@@ -38,8 +38,16 @@ const wallExplanation =
 
 const markupBudget = 200 * 1024;
 const htmlWhitespace = " \t\n\r\f";
-const rawTextTags = new Set(["script", "style", "textarea"]);
-const inertTags = new Set(["template", "noscript", "code", "pre"]);
+const rawTextTags = new Set(["script", "style", "textarea", "title"]);
+const inertTags = new Set([
+  "template",
+  "noscript",
+  "code",
+  "pre",
+  "blockquote",
+]);
+const executableScriptType =
+  /^(?:|module|application\/(?:x-)?(?:java|ecma)script|text\/(?:javascript(?:1\.[0-5])?|(?:x-)?(?:java|ecma)script|jscript|livescript))$/;
 
 const inspectedAttributes = new Set([
   "type",
@@ -77,7 +85,7 @@ function actionPath(value: string | undefined): string {
   return `/${(value ?? "").trim().split(/[?#]/, 1)[0]}`;
 }
 
-function activeControls(body: string, collectText = false) {
+function projectMarkup(body: string) {
   const html = body.slice(0, markupBudget);
   const lower = html.replace(/[A-Z]/g, (char) => char.toLowerCase());
   let cursor = 0;
@@ -90,11 +98,12 @@ function activeControls(body: string, collectText = false) {
   let shellMarker = false;
   let challengeRuntime = false;
   const visible: string[] = [];
+  let title = "";
 
   // Each scan consumes the tag or its attributes before moving on.
   while (cursor < html.length) {
     const next = html.indexOf("<", cursor);
-    if (collectText && inert.length === 0 && cursor !== next) {
+    if (inert.length === 0 && cursor !== next) {
       visible.push(html.slice(cursor, next === -1 ? undefined : next));
     }
     if (next === -1) break;
@@ -170,9 +179,8 @@ function activeControls(body: string, collectText = false) {
     if (html[cursor] !== ">") continue;
     cursor++;
     if (
-      collectText &&
       inert.length === 0 &&
-      /^(?:p|div|section|title|h[1-6]|br|li)$/.test(tag)
+      /^(?:p|div|section|article|h[1-6]|br|li)$/.test(tag)
     )
       visible.push("\n");
     if (inert.length === 0) {
@@ -225,12 +233,19 @@ function activeControls(body: string, collectText = false) {
       ) {
         end = lower.indexOf(endTag, end + endTag.length);
       }
-      if (tag === "script" && inert.length === 0) {
-        challengeRuntime ||=
-          /\/cdn-cgi\/challenge-platform\//.test(attrs.src ?? "") ||
-          /\b(?:window\.)?_cf_chl_opt\b\s*=/.test(
-            lower.slice(cursor, end === -1 ? undefined : end),
-          );
+      if (inert.length === 0) {
+        if (tag === "title" && !title) {
+          title = html.slice(cursor, end === -1 ? undefined : end).trim();
+        } else if (
+          tag === "script" &&
+          executableScriptType.test((attrs.type ?? "").trim())
+        ) {
+          challengeRuntime ||=
+            /\/cdn-cgi\/challenge-platform\//.test(attrs.src ?? "") ||
+            /\b(?:window\.)?_cf_chl_opt\b\s*=/.test(
+              lower.slice(cursor, end === -1 ? undefined : end),
+            );
+        }
       }
       if (end === -1) break;
       cursor = end;
@@ -261,7 +276,8 @@ function activeControls(body: string, collectText = false) {
     widget,
     shellMarker,
     challengeRuntime,
-    visibleText: visible.join(""),
+    text: visible.join(""),
+    title,
   };
 }
 
@@ -286,25 +302,76 @@ function recordControl(
   }
 }
 
+function removeCodeSpans(paragraph: string): string {
+  const ticks = [...paragraph.matchAll(/(?<![\\\x60])\x60+/g)];
+  const nextBySize = new Map<number, number>();
+  const closing = new Map<number, number>();
+  for (let i = ticks.length - 1; i >= 0; i--) {
+    const size = ticks[i][0].length;
+    const next = nextBySize.get(size);
+    if (next !== undefined) closing.set(i, next);
+    nextBySize.set(size, i);
+  }
+  let cursor = 0;
+  const parts: string[] = [];
+  for (let i = 0; i < ticks.length; i++) {
+    const end = closing.get(i);
+    if (end === undefined) continue;
+    parts.push(paragraph.slice(cursor, ticks[i].index), " ");
+    cursor = ticks[end].index + ticks[end][0].length;
+    i = end;
+  }
+  return parts.join("") + paragraph.slice(cursor);
+}
+
 function removeMarkdownExamples(markdown: string): string {
   let fence = "";
-  return markdown
+  let quoteParagraph = false;
+  const text = markdown
     .split(/\r?\n/)
     .map((line) => {
-      const delimiter = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+      // Only a matching fence delimiter closes a multiline code example.
+      const delimiter = /^ {0,3}(\x60{3,}|~{3,})/.exec(line)?.[1];
       if (fence) {
         if (delimiter?.startsWith(fence) && line.trim() === delimiter)
           fence = "";
         return "";
       }
+      const quoted = /^ {0,3}>[ \t]?(.*)/.exec(line);
+      if (quoted) {
+        quoteParagraph = quoted[1].trim().length > 0;
+        return "";
+      }
+      if (
+        quoteParagraph &&
+        line.trim() &&
+        !delimiter &&
+        !/^ {0,3}(?:#{1,6}\s|[-*+]\s|\d+\.\s|<)/.test(line)
+      )
+        return "";
+      quoteParagraph = false;
       if (delimiter) {
         fence = delimiter;
         return "";
       }
-      if (/^\s*>|^(?: {4}|\t)/.test(line)) return "";
-      return line.replace(/`+[^`]*`+/g, "");
+      if (/^(?: {4}|\t)/.test(line)) return "";
+      return line;
     })
     .join("\n");
+  return text
+    .split(/(\n\s*\n)/)
+    .map(removeCodeSpans)
+    .join("");
+}
+
+function projectPage(body: string, html: boolean) {
+  const text = html ? body : removeMarkdownExamples(body);
+  const markup =
+    html ||
+    /<(?:!--|\/?(?:!doctype|html|head|body|main|article|section|p|h[1-6]|title|div|script|form|code|pre|blockquote|template|noscript|textarea|style)\b)/i.test(
+      text,
+    );
+  return markup ? projectMarkup(text) : { text };
 }
 
 type PageAssessment =
@@ -316,24 +383,17 @@ function classifyPage(
   status: number,
   url: URL,
   redirected: boolean,
-  article?: { text: string; title: string },
+  extractorTitle = "",
   html = false,
 ): PageAssessment {
   const accessDenied = status === 401 || status === 403;
   const authRoute =
     (accessDenied || redirected) &&
     (loginPath.test(url.pathname) || /^\/auth\/?$/.test(url.pathname));
-  const evidenceSource = html ? body : removeMarkdownExamples(body);
-  const markup =
-    html ||
-    /<(?:!--|\/?(?:!doctype|html|head|body|main|title|div|script|form|code|pre|template|noscript|textarea|style)\b)/i.test(
-      evidenceSource,
-    );
-  const controls = markup ? activeControls(evidenceSource, true) : undefined;
-  // Evaluate article density on the extraction, but only active markup can supply gate evidence.
-  const content = controls?.visibleText ?? evidenceSource;
-  const proseText = !html && markup ? content : article?.text || content;
-  const paragraphs = proseText
+  const page = projectPage(body, html);
+  const content = page.text;
+  const title = extractorTitle || ("title" in page ? page.title : "");
+  const paragraphs = content
     .split(/\n\s*\n/)
     .map((part) => part.trim())
     .filter(Boolean);
@@ -362,7 +422,7 @@ function classifyPage(
   const substantialParagraphs = prose.filter((length) => length >= 60).length;
   const readable =
     proseLength >= 200 &&
-    (proseLength >= proseText.length / 2 || substantialParagraphs >= 2);
+    (proseLength >= content.length / 2 || substantialParagraphs >= 2);
 
   // Keep educational material, even when it quotes the same instructions as a gate.
   if (!accessDenied && readable) return { kind: "readable" };
@@ -371,26 +431,28 @@ function classifyPage(
     .split(/(?<=[.!?])\s+|\n+/)
     .map((line) => line.trim().replace(/^#{1,6}\s+|^[-*]\s+/, ""));
   const auth =
-    lines.some((line) => authGate.test(line)) ||
-    (!markup && authGate.test(article?.title ?? ""));
-  const challenge = lines.some((line) => captchaGate.test(line));
+    lines.some((line) => authGate.test(line)) || authGate.test(title);
+  const challenge =
+    lines.some((line) => captchaGate.test(line)) ||
+    captchaGate.test(title) ||
+    /^(?:attention required|just a moment)[.!…]*\s*\|\s*cloudflare$/i.test(
+      title.trim(),
+    );
   const shellReference =
     /(?:^|\n)\s*(?:[#*-]+\s*)?(?:cf-chl-[\w-]+|__cf_chl_[\w-]+|(?:window\.)?_cf_chl_opt\s*=|\/cdn-cgi\/challenge-platform\/)/i.test(
       content,
     );
   const shellHeading =
-    /(?:^|\n)\s*(?:#+\s*)?(?:just a moment|attention required|checking your browser)(?:[.!…]*|\s*\|\s*cloudflare)\s*(?:\n|$)/i;
-  const heading =
-    shellHeading.test(content) ||
-    (!markup && shellHeading.test(article?.title ?? ""));
+    /(?:^|\n)\s*(?:#+\s*)?(?:just a moment|attention required|checking your browser)[.!…]*(?:\s*\|\s*cloudflare)?\s*(?:\n|$)/i;
+  const heading = shellHeading.test(content) || shellHeading.test(title);
   const guidance = challengeGuidance.test(content);
   const provider =
     /\b(?:cloudflare ray id\s*[:：]|cloudflare turnstile challenge\b)/i.test(
       content,
     );
-  const marker = shellReference || controls?.shellMarker;
-  const runtime = controls?.challengeRuntime;
-  const widget = controls?.widget;
+  const marker = shellReference || ("shellMarker" in page && page.shellMarker);
+  const runtime = "challengeRuntime" in page && page.challengeRuntime;
+  const widget = "widget" in page && page.widget;
   // A shell needs distinct page-level signs. One provider reference, element, or script can occur on a normal page.
   const confirmedShell =
     (runtime && (marker || heading || guidance || provider || widget)) ||
@@ -399,7 +461,7 @@ function classifyPage(
   if (auth && challenge && !accessDenied && !authRoute)
     return { kind: "unresolved_wall" };
   if (challenge) return { kind: "wall", reason: "captcha_detected" };
-  if (authRoute || auth || controls?.login)
+  if (authRoute || auth || ("login" in page && page.login))
     return { kind: "wall", reason: "login_wall_detected" };
   if (
     heading ||
@@ -506,7 +568,7 @@ async function direct(url: URL, signal: AbortSignal): Promise<Page> {
       response.status,
       target,
       target.href !== url.href,
-      article,
+      undefined,
       html,
     );
     if (article.text.length < 200)
@@ -612,10 +674,13 @@ async function firecrawl(
     signal,
   );
   const content = text(data.markdown);
-  requireReadable(content, pageStatus, target, target.href !== url.href, {
-    text: content,
-    title: text(metadata.title),
-  });
+  requireReadable(
+    content,
+    pageStatus,
+    target,
+    target.href !== url.href,
+    text(metadata.title),
+  );
   if (pageStatus >= 400) throw new Failure(`http_${pageStatus}`);
   if (response.success === false) throw new Failure("backend_error");
   return {
@@ -635,7 +700,7 @@ async function anysearch(
   const call = await openAnySearch(key, signal);
   const page = await anySearchExtract(call, url.href);
   const target = await remoteTarget(page.url, url, signal);
-  requireReadable(page.text, 200, target, target.href !== url.href, page);
+  requireReadable(page.text, 200, target, target.href !== url.href, page.title);
   if (apacheOrNginxStatus.test(page.text))
     throw new Failure(page.text.includes("404") ? "http_404" : "http_410");
   return { text: page.text, title: page.title, url: target.href, status: 200 };

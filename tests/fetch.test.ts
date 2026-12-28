@@ -976,3 +976,192 @@ it("allows the last extractor to recover from an isolated Firecrawl challenge ma
     ],
   });
 });
+
+const exampleProse =
+  "This sample documents a process and lists the observations from an experiment. ".repeat(
+    8,
+  );
+
+const markdownExamples = [
+  [
+    "backtick fence",
+    ["```text", exampleProse, "", exampleProse, "```"].join("\n"),
+  ],
+  [
+    "tilde fence",
+    ["~~~text", exampleProse, "", exampleProse, "~~~"].join("\n"),
+  ],
+  [
+    "multiline inline span",
+    ["``" + exampleProse, "`inner` " + exampleProse + "``"].join("\n"),
+  ],
+  ["quoted example", `> ${exampleProse}\n> ${exampleProse}`],
+  ["lazy quote continuation", `> ${exampleProse}\n${exampleProse}`],
+] as const;
+
+it.each(
+  extractors.flatMap((engine) =>
+    markdownExamples.map(([kind, example]) => ({ engine, kind, example })),
+  ),
+)(
+  "does not count $kind in a challenge returned by $engine",
+  async ({ engine, example }) => {
+    mockExtractor(engine, `Verify you are human.\n\n${example}`);
+    expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+      status: "captcha_blocked",
+      reason: "captcha_detected",
+    });
+  },
+);
+
+it.each(
+  extractors.flatMap((engine) =>
+    ["```", "~~~"].map((fence) => ({ engine, fence })),
+  ),
+)(
+  "keeps $engine article prose beside a $fence challenge example",
+  async ({ engine, fence }) => {
+    mockExtractor(
+      engine,
+      `${article}\n\n${fence}html\n${shellExample}\n\nVerify you are human.\n${fence}`,
+    );
+    expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+      status: "ok",
+      engine_used: engine,
+    });
+  },
+);
+
+it.each(["direct", ...extractors] as const)(
+  "excludes long JSON-LD data from challenge prose scoring for %s",
+  async (engine) => {
+    const page = `<html><body><h1>Verify you are human</h1><script type="application/ld+json">${JSON.stringify({ description: exampleProse })}</script></body></html>`;
+    if (engine === "direct") direct(page);
+    else mockExtractor(engine, page);
+    expect(
+      await runFetch(
+        { url, mode: engine === "direct" ? "fast" : "render" },
+        config,
+      ),
+    ).toMatchObject({
+      status: "captcha_blocked",
+      reason: "captcha_detected",
+    });
+  },
+);
+
+it.each(["direct", ...extractors] as const)(
+  "keeps %s article prose beside challenge markers in a JSON data script",
+  async (engine) => {
+    const page = `<html><head><title>Challenge guide</title></head><body><article><p>${article}</p><script type="application/json">${JSON.stringify({ example: "window._cf_chl_opt = {};" })}</script></article></body></html>`;
+    if (engine === "direct") direct(page);
+    else mockExtractor(engine, page);
+    expect(
+      await runFetch(
+        { url, mode: engine === "direct" ? "fast" : "render" },
+        config,
+      ),
+    ).toMatchObject({
+      status: "ok",
+      engine_used: engine,
+      text: expect.stringContaining("The report"),
+    });
+  },
+);
+
+it.each([
+  "application/json",
+  "application/ld+json",
+  "text/template",
+  "text/plain",
+  "text/javascript; charset=utf-8",
+])(
+  "does not use %s data scripts to corroborate a waiting heading",
+  async (type) => {
+    direct(
+      `<html><head><title>Just a moment</title><script type="${type}" src="/cdn-cgi/challenge-platform/example.js">window._cf_chl_opt = {};</script></head><body>Please wait.</body></html>`,
+    );
+    mockExtractor("firecrawl", article);
+    expect(await runFetch({ url }, config)).toMatchObject({
+      status: "ok",
+      engine_used: "firecrawl",
+      fallback_trace: [
+        { engine: "direct", status: "unresolved_wall" },
+        { engine: "firecrawl", status: "ok" },
+      ],
+    });
+  },
+);
+
+it.each(["text/javascript", "application/javascript", "module"])(
+  "uses executable %s challenge scripts with corroborating page context",
+  async (type) => {
+    direct(
+      `<html><head><title>Just a moment</title><script type="${type}">window._cf_chl_opt = {};</script></head><body>Please wait.</body></html>`,
+    );
+    expect(await runFetch({ url, mode: "fast" }, keyless)).toMatchObject({
+      status: "captcha_blocked",
+    });
+  },
+);
+
+const captchaTitles = [
+  {
+    title: "Verify you are human",
+    status: "captcha_blocked",
+    reason: "captcha_detected",
+  },
+  {
+    title: "Attention Required! | Cloudflare",
+    status: "captcha_blocked",
+    reason: "captcha_detected",
+  },
+  { title: "Just a moment...", status: "error", reason: "unresolved_wall" },
+] as const;
+
+it.each(
+  extractors.flatMap((engine) =>
+    captchaTitles.map((entry) => ({ engine, ...entry })),
+  ),
+)(
+  "does not return thin $engine content as ok when only its title says $title",
+  async ({ engine, title, status, reason }) => {
+    mockExtractor(engine, "Please wait.", title);
+    const result = await runFetch({ url, mode: "render" }, config);
+    expect(result).toMatchObject({ status, reason });
+    expect(result.fallback_trace).toContainEqual({ engine, status: reason });
+  },
+);
+
+it.each(
+  extractors.flatMap((engine) =>
+    captchaTitles.map(({ title }) => ({ engine, title })),
+  ),
+)(
+  "keeps genuine $engine prose despite metadata title $title",
+  async ({ engine, title }) => {
+    mockExtractor(engine, article, title);
+    expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+      status: "ok",
+      engine_used: engine,
+      text: expect.stringContaining("The report"),
+    });
+  },
+);
+
+it.each(extractors)(
+  "retains conflicting gate protection for %s CAPTCHA metadata",
+  async (engine) => {
+    mockExtractor(
+      engine,
+      "Sign in to continue viewing this page.",
+      "Verify you are human",
+    );
+    const result = await runFetch({ url, mode: "render" }, config);
+    expect(result.status).toBe("error");
+    expect(result.fallback_trace).toContainEqual({
+      engine,
+      status: "unresolved_wall",
+    });
+  },
+);
