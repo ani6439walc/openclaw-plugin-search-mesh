@@ -81,7 +81,7 @@ export async function openAnySearch(key: string, signal: AbortSignal) {
       params: {
         protocolVersion: "2025-03-26",
         capabilities: {},
-        clientInfo: { name: "openclaw-web-router", version: "2026.12.21" },
+        clientInfo: { name: "openclaw-search-mesh", version: "2026.12.21" },
       },
     },
     signal,
