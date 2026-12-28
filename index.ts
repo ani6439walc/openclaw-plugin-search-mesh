@@ -2,11 +2,17 @@ import {
   definePluginEntry,
   type OpenClawPluginApi,
 } from "openclaw/plugin-sdk/plugin-entry";
+import { markdownToText } from "openclaw/plugin-sdk/provider-web-fetch";
 import { wrapExternalContent } from "openclaw/plugin-sdk/security-runtime";
 import { jsonResult } from "openclaw/plugin-sdk/tool-results";
 import { Type } from "typebox";
 import { fetchModes, runFetch } from "./src/fetch.js";
-import { createSearch, freshnessOptions, searchModes } from "./src/search.js";
+import {
+  createSearch,
+  freshnessOptions,
+  providerFreshnessOptions,
+  searchModes,
+} from "./src/search.js";
 import { record, settings } from "./src/shared.js";
 
 const id = "web-router";
@@ -14,25 +20,32 @@ const searchDescription =
   "Search the web with topic and freshness controls, a fallback trace, and citations.";
 const fetchDescription =
   "Extract a public web page in auto, fast, or render mode. Returns login or CAPTCHA guidance when blocked.";
-const searchParameters = Type.Object(
-  {
-    query: Type.String({ minLength: 1 }),
-    mode: Type.Optional(
-      Type.Union(
-        searchModes.map((mode) => Type.Literal(mode)),
-        { default: "general" },
+const searchSchema = (
+  values: typeof freshnessOptions | typeof providerFreshnessOptions,
+) =>
+  Type.Object(
+    {
+      query: Type.String({ minLength: 1 }),
+      mode: Type.Optional(
+        Type.Union(
+          searchModes.map((mode) => Type.Literal(mode)),
+          { default: "general" },
+        ),
       ),
-    ),
-    count: Type.Optional(Type.Integer({ minimum: 1, maximum: 10, default: 5 })),
-    freshness: Type.Optional(
-      Type.Union(
-        freshnessOptions.map((value) => Type.Literal(value)),
-        { default: "any" },
+      count: Type.Optional(
+        Type.Integer({ minimum: 1, maximum: 10, default: 5 }),
       ),
-    ),
-  },
-  { additionalProperties: false },
-);
+      freshness: Type.Optional(
+        Type.Union(
+          values.map((value) => Type.Literal(value)),
+          { default: "any" },
+        ),
+      ),
+    },
+    { additionalProperties: false },
+  );
+const searchParameters = searchSchema(freshnessOptions);
+const providerSearchParameters = searchSchema(providerFreshnessOptions);
 const fetchParameters = Type.Object(
   {
     url: Type.String({ minLength: 1 }),
@@ -43,6 +56,16 @@ const fetchParameters = Type.Object(
       ),
     ),
     maxChars: Type.Optional(Type.Integer({ minimum: 1, default: 20_000 })),
+  },
+  { additionalProperties: false },
+);
+
+const providerFetchParameters = Type.Object(
+  {
+    ...fetchParameters.properties,
+    extractMode: Type.Optional(
+      Type.Union([Type.Literal("markdown"), Type.Literal("text")]),
+    ),
   },
   { additionalProperties: false },
 );
@@ -96,12 +119,13 @@ export default definePluginEntry({
         ...provider("geminiApiKey"),
         createTool: ({ config }) => ({
           description: searchDescription,
-          parameters: searchParameters,
+          parameters: providerSearchParameters,
           execute: async (args, context) => {
             const output = await search(
               args,
               settings(config ?? api.config),
               context?.signal,
+              providerFreshnessOptions,
             );
             return {
               ...output,
@@ -117,7 +141,7 @@ export default definePluginEntry({
         ...provider("firecrawlApiKey"),
         createTool: ({ config }) => ({
           description: fetchDescription,
-          parameters: fetchParameters,
+          parameters: providerFetchParameters,
           execute: async (args, context) => {
             const output = await runFetch(
               args,
@@ -129,9 +153,13 @@ export default definePluginEntry({
                 ...output,
                 status: output.http_status,
                 extractor: output.engine_used,
+                text:
+                  args.extractMode === "text"
+                    ? markdownToText(output.text)
+                    : output.text,
               };
             }
-            return { ...output, status: 0, text: JSON.stringify(output) };
+            throw new Error(JSON.stringify(output));
           },
         }),
       });

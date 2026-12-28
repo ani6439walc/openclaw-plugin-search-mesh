@@ -252,3 +252,105 @@ it("preserves Tier 1 and Tier 2 deadlines within the 35s chain", async () => {
     })),
   });
 });
+
+it.each([
+  [
+    {
+      success: false,
+      code: "SCRAPE_DNS_RESOLUTION_ERROR",
+      error: "Host not found",
+    },
+    422,
+  ],
+  [{ success: false, error: { message: "DNS resolution failure" } }, 200],
+  [
+    {
+      success: false,
+      data: { metadata: { error: { code: "SCRAPE_DNS_RESOLUTION_ERROR" } } },
+    },
+    400,
+  ],
+] as const)(
+  "stops after a definitive Firecrawl DNS failure (HTTP %s)",
+  async (body, status) => {
+    direct("Forbidden", 403);
+    const cloud = vi.fn(async () => jsonResponse(body, status));
+    vi.stubGlobal("fetch", cloud);
+    expect(await runFetch({ url }, config)).toMatchObject({
+      status: "error",
+      reason: "dns_not_found",
+      fallback_trace: [
+        { engine: "direct", status: "http_403" },
+        { engine: "firecrawl", status: "dns_not_found" },
+      ],
+    });
+    expect(cloud).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("continues to AnySearch on a temporary DNS outage from Firecrawl", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (endpoint: string, init?: RequestInit) => {
+      if (endpoint.includes("firecrawl"))
+        return jsonResponse(
+          {
+            success: false,
+            code: "SCRAPE_DNS_RESOLUTION_ERROR",
+            error: "Temporary DNS resolution failure: EAI_AGAIN",
+          },
+          503,
+        );
+      return mockMcp(init, () => ({
+        structuredContent: { content: article, url },
+      }));
+    }),
+  );
+  expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+    status: "ok",
+    engine_used: "anysearch",
+    fallback_trace: [
+      { engine: "firecrawl", status: "http_503" },
+      { engine: "anysearch", status: "ok" },
+    ],
+  });
+});
+
+it.each([
+  "<footer>Sign in to continue or visit the login page.</footer>",
+  "<footer><div class='g-recaptcha'>reCAPTCHA</div></footer>",
+  "<p>Examples include 'sign in to continue' and 'verify you are human' CAPTCHA prompts.</p>",
+])("returns a readable public article that includes %s", async (extra) => {
+  direct(html.replace("</body>", extra + "</body>"));
+  expect(await runFetch({ url }, keyless)).toMatchObject({
+    status: "ok",
+    engine_used: "direct",
+  });
+});
+
+it.each(["firecrawl", "anysearch"] as const)(
+  "accepts a readable article from %s that discusses CAPTCHA and login prompts",
+  async (engine) => {
+    const markdown =
+      article +
+      " Examples include 'sign in to continue' and 'verify you are human' CAPTCHA prompts.";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (endpoint: string, init?: RequestInit) => {
+        if (endpoint.includes("firecrawl")) {
+          return engine === "firecrawl"
+            ? jsonResponse({ data: { markdown } })
+            : jsonResponse({}, 503);
+        }
+        return mockMcp(init, () => ({
+          structuredContent: { content: markdown, url },
+        }));
+      }),
+    );
+    expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+      status: "ok",
+      engine_used: engine,
+      text: markdown,
+    });
+  },
+);

@@ -1,6 +1,6 @@
 # Web Router development
 
-The package name is `openclaw-plugin-web-router`. Keep the plugin ID `web-router`, TypeScript ESM output at `dist/index.js`, and package manager `pnpm@12.15.0`. The release, SDK development and peer dependencies, and OpenClaw package compatibility and build metadata are pinned to OpenClaw 2026.12.21.
+The package name is `openclaw-plugin-web-router`. Keep the plugin ID `web-router`, TypeScript ESM output at `dist/index.js`, and package manager `pnpm@12.15.0`. The release, SDK development and peer dependencies, and OpenClaw build metadata are pinned to OpenClaw 2026.12.21. The `compat.pluginApi` range `>=2026.12.21` declares the minimum supported API version. When configuring an existing Gateway, merge `web-router` into `plugins.allow` and preserve the other plugin IDs.
 
 ## Code map
 
@@ -10,6 +10,12 @@ The package name is `openclaw-plugin-web-router`. Keep the plugin ID `web-router
 - `src/fetch.ts` owns the guarded direct fetch, extraction, remote fallback and blocked-page guidance.
 - `src/shared.ts` owns config and SecretRef lookup, response size limits, deadline propagation and sanitized failure codes.
 - `openclaw.plugin.json` is the config and capability contract. Keep its declarations aligned with runtime registration.
+
+## Routing and SDK contracts
+
+- AnySearch general search calls `search` directly. News also calls `search` directly with `domain: "general"` and `sub_domain: "general.realtime"`. Tech, academic, social, and images first discover subdomains. Cache only nonempty discoveries and omit routes with unsupported required parameters.
+- The native `web_search` adapter also supports `freshness: "year"`. The explicit tool publishes `day | week | month | any`.
+- The native `web_fetch` adapter uses the SDK Markdown-to-text helper for `extractMode: "text"` and throws a structured error message for failed fetches. Preserve structured failure objects on the explicit `web_router_fetch` tool.
 
 ## Verification
 

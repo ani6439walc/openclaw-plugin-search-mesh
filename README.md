@@ -1,10 +1,10 @@
 # OpenClaw Web Router
 
-Web Router is a TypeScript ESM plugin for OpenClaw **2026.12.21**. It routes public web search and page extraction through multiple backends.
+Web Router is a TypeScript ESM plugin for OpenClaw **2026.12.21**. The `compat.pluginApi` range `>=2026.12.21` declares the minimum supported plugin API version. It routes public web search and page extraction through multiple backends.
 
 ## Configuration
 
-Build the plugin, then add this configuration to your OpenClaw settings. Use the absolute path to the repository or installed package.
+Build the plugin, then add this configuration to your OpenClaw settings. Use the absolute path to the repository or installed package. Merge `web-router` into your existing `plugins.allow` list and retain the other plugin IDs.
 
 ```json
 {
@@ -48,8 +48,8 @@ The plugin owns two provider registrations and two explicit tools. `x_search` co
 
 ### SDK behavior in 2026.12.21
 
-- The built-in `web_search` calls the selected provider and normalizes the result. Its tool schema omits `mode`, and the normalizer projects search results into the core response schema. Call `web_router_search` to select a mode and receive `engine_used`, `fallback_trace`, and Gemini's optional `summary`.
-- The built-in `web_fetch` makes a core HTTP request before it considers the configured provider. It calls that provider as an extraction fallback and normalizes its result to the core response schema. Call `web_router_fetch` to select the starting tier and receive the structured status and trace. Set tool policy for these explicit tool names wherever access needs to be restricted.
+- The built-in `web_search` calls the selected provider and normalizes the result. The provider accepts the built-in `freshness: "year"` and passes a year filter or hint to every backend. Its tool schema omits `mode`, and the normalizer projects search results into the core response schema. Call `web_router_search` to select a mode and receive `engine_used`, `fallback_trace`, and Gemini's optional `summary`.
+- The built-in `web_fetch` makes a core HTTP request before it considers the configured provider. It calls that provider as an extraction fallback and normalizes successful results to the core response schema. The provider uses the SDK Markdown-to-text conversion for `extractMode: "text"` and throws failures with a structured error message. Call `web_router_fetch` to select the starting tier and receive the structured status and trace. Set tool policy for these explicit tool names wherever access needs to be restricted.
 
 ## Search
 
@@ -64,7 +64,7 @@ The plugin owns two provider registrations and two explicit tools. `x_search` co
 | `social`   | Gemini → AnySearch → Firecrawl → SearXNG | Reddit, Hacker News and forums, AnySearch `social_media`, then web/general                               |
 | `images`   | Firecrawl → AnySearch → SearXNG          | Firecrawl images, AnySearch `resource` and SearXNG images                                                |
 
-Gemini uses Google Search grounding and extracts source chunks and grounding support snippets. Gemini and AnySearch get a freshness hint. Firecrawl receives `tbs` and SearXNG receives `time_range`. AnySearch connects via Streamable HTTP JSON-RPC, handles JSON and SSE responses, and uses the vendor's client header. For vertical search it caches successful `get_sub_domains` discovery for 24 hours. It batches two or three discovered subdomains, supplying required parameters, or uses one `search` call. Discovery failure falls back to standard search. The router submits available request IDs through free background `score` calls with an independent 5-second deadline.
+Gemini uses Google Search grounding and extracts source chunks and grounding support snippets. Gemini and AnySearch get a freshness hint. Firecrawl receives `tbs` and SearXNG receives `time_range`. AnySearch connects via Streamable HTTP JSON-RPC, handles JSON and SSE responses, and uses the vendor's client header. General calls `search` directly. News also calls `search` directly with `domain: "general"` and `sub_domain: "general.realtime"`. Tech, academic, social, and images first call `get_sub_domains` and cache nonempty discoveries for 24 hours. The router skips subdomains whose required parameters it cannot supply. It batches two or three eligible subdomains, uses a single eligible subdomain when available, and falls back to a standard search when discovery produces no eligible route. The router submits available request IDs through free background `score` calls with an independent 5-second deadline.
 
 Network, timeout, authentication, quota and empty-result failures advance the chain. SearXNG gets up to 12 seconds for cold starts within the 30-second total budget. The process keeps successful results for 15 minutes in a 256-entry LRU keyed by query, mode, freshness and count. Results are deduplicated by normalized URL and truncated to count.
 
@@ -74,8 +74,8 @@ The explicit tool returns `{ engine_used, fallback_trace, results, summary? }`. 
 
 `web_router_fetch` takes a required HTTP(S) `url`, optional `mode` (`auto` by default), and `maxChars` (a positive integer, default 20,000).
 
-1. **Direct HTTP and local extraction**. Up to 10 seconds. The OpenClaw SDK pins DNS and checks redirects. Readability extracts HTML into lightweight Markdown. A 200 response with at least 200 characters of usable body returns directly. A thin SPA shell, access error, timeout or extraction failure can progress to Firecrawl. A definitive 404, 410, NXDOMAIN or SSRF rejection ends the chain.
-2. **Firecrawl scrape**. Up to 20 seconds, requesting Markdown with `onlyMainContent: true` and `maxAge: 172800000` (48 hours).
+1. **Direct HTTP and local extraction**. Up to 10 seconds. The OpenClaw SDK pins DNS and checks redirects. Readability extracts HTML into lightweight Markdown. A 200 response with at least 200 characters of usable body returns directly. A thin SPA shell, access error, timeout or extraction failure can progress to Firecrawl. A definitive 404, 410, NXDOMAIN or SSRF rejection ends the chain. Public pages with readable text can include sign-in or CAPTCHA references.
+2. **Firecrawl scrape**. Up to 20 seconds, requesting Markdown with `onlyMainContent: true` and `maxAge: 172800000` (48 hours). A definitive DNS failure reported by Firecrawl ends the chain. Temporary failures can proceed to AnySearch.
 3. **AnySearch extract**. Uses the time remaining in the chain, up to 15 seconds.
 4. **Structured guidance**. A login or paywall returns `auth_required` and asks the caller to use the user's logged-in `openclaw` browser profile. A CAPTCHA returns `captcha_blocked` and tells the caller to report the block. Identified walls stop routing as soon as they are found. The router does not launch a browser or attempt CAPTCHA bypass.
 

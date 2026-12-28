@@ -37,16 +37,15 @@ function detectBlock(
   status: number,
   url: URL,
   redirected: boolean,
+  readableLength: number,
 ) {
+  const accessDenied = status === 401 || status === 403;
+  const authRoute =
+    (accessDenied || redirected) && loginPath.test(url.pathname);
+  if (!accessDenied && !authRoute && readableLength >= 200) return;
   if (captcha.test(body)) throw new Failure("captcha_detected");
-  const wall = loginWall.test(body);
-  if (
-    wall ||
-    ((status === 401 || status === 403 || redirected) &&
-      loginPath.test(url.pathname))
-  ) {
+  if (authRoute || loginWall.test(body))
     throw new Failure("login_wall_detected");
-  }
 }
 
 function extractHtml(html: string) {
@@ -91,18 +90,33 @@ async function direct(url: URL, signal: AbortSignal): Promise<Page> {
     const contentType = response.headers.get("content-type") ?? "";
     const body = await bodyText(response);
     const target = publicUrl(finalUrl);
-    detectBlock(body, response.status, target, target.href !== url.href);
-    if (response.status !== 200) throw new Failure(`http_${response.status}`);
+    if (response.status !== 200) {
+      detectBlock(body, response.status, target, target.href !== url.href, 0);
+      throw new Failure(`http_${response.status}`);
+    }
     const html =
       /html|xhtml/i.test(contentType) ||
       /^\s*(?:<!doctype html|<html\b)/i.test(body);
-    const article = html ? extractHtml(body) : { text: body.trim(), title: "" };
+    let article: { text: string; title: string };
+    try {
+      article = html ? extractHtml(body) : { text: body.trim(), title: "" };
+    } catch {
+      detectBlock(body, response.status, target, target.href !== url.href, 0);
+      throw new Failure("extraction_failed");
+    }
     if (
       !html &&
       contentType &&
       !/^(?:text\/|application\/(?:json|[\w.+-]+\+json))/i.test(contentType)
     )
       throw new Failure("unsupported_content_type");
+    detectBlock(
+      body,
+      response.status,
+      target,
+      target.href !== url.href,
+      article.text.length,
+    );
     if (article.text.length < 200)
       throw new Failure(spa.test(body) ? "spa_shell" : "insufficient_content");
     return { ...article, url: target.href, status: response.status };
@@ -130,6 +144,39 @@ async function remoteTarget(
   return target;
 }
 
+function isFirecrawlDnsFailure(response: Record<string, unknown>): boolean {
+  const data = record(response.data);
+  const metadata = record(data.metadata);
+  const scopes = [
+    response,
+    record(response.error),
+    data,
+    record(data.error),
+    metadata,
+    record(metadata.error),
+  ];
+  const messages = scopes
+    .flatMap((scope) => [scope.error, scope.message])
+    .map(text);
+  if (
+    messages.some((message) =>
+      /\b(?:EAI_AGAIN|SERVFAIL|timeout|timed out|temporary|transient)\b/i.test(
+        message,
+      ),
+    )
+  ) {
+    return false;
+  }
+  return (
+    scopes.some((scope) => scope.code === "SCRAPE_DNS_RESOLUTION_ERROR") ||
+    messages.some((message) =>
+      /\b(?:SCRAPE_DNS_RESOLUTION_ERROR|ENOTFOUND|NXDOMAIN|DNS (?:resolution|lookup) fail(?:ed|ure)|failed to resolve (?:the )?(?:host(?:name)?|domain))\b/i.test(
+        message,
+      ),
+    )
+  );
+}
+
 async function firecrawl(
   url: URL,
   settings: Settings,
@@ -137,29 +184,31 @@ async function firecrawl(
 ): Promise<Page> {
   const key = await settings.key("firecrawlApiKey");
   signal.throwIfAborted();
-  const response = await json(
-    await post(
-      "https://api.firecrawl.dev/v2/scrape",
-      {
-        url: url.href,
-        formats: ["markdown"],
-        onlyMainContent: true,
-        maxAge: 172_800_000,
-        timeout: 20_000,
-      },
-      signal,
-      bearer(key),
-    ).catch((error: unknown) => {
-      if (
-        error instanceof Failure &&
-        (error.message === "http_404" || error.message === "http_410")
-      ) {
-        throw new Failure(`backend_${error.message}`);
-      }
-      throw error;
-    }),
-    key,
+  const http = await post(
+    "https://api.firecrawl.dev/v2/scrape",
+    {
+      url: url.href,
+      formats: ["markdown"],
+      onlyMainContent: true,
+      maxAge: 172_800_000,
+      timeout: 20_000,
+    },
+    signal,
+    bearer(key),
+    true,
   );
+  // Firecrawl delivers structured errors on non-2xx responses as well.
+  const response: Record<string, unknown> = await json(http, key).catch(
+    (error: unknown) => {
+      if (http.ok) throw error;
+      return {};
+    },
+  );
+  if (isFirecrawlDnsFailure(response)) throw new Failure("dns_not_found");
+  if (!http.ok) {
+    const prefix = http.status === 404 || http.status === 410 ? "backend_" : "";
+    throw new Failure(`${prefix}http_${http.status}`);
+  }
   const data = record(response.data);
   const metadata = record(data.metadata);
   const pageStatus = upstreamStatus(metadata.statusCode);
@@ -171,7 +220,13 @@ async function firecrawl(
     signal,
   );
   const content = text(data.markdown);
-  detectBlock(content, pageStatus, target, target.href !== url.href);
+  detectBlock(
+    content,
+    pageStatus,
+    target,
+    target.href !== url.href,
+    content.length,
+  );
   if (pageStatus >= 400) throw new Failure(`http_${pageStatus}`);
   if (response.success === false) throw new Failure("backend_error");
   return {
@@ -191,7 +246,13 @@ async function anysearch(
   const call = await openAnySearch(key, signal);
   const page = await anySearchExtract(call, url.href);
   const target = await remoteTarget(page.url, url, signal);
-  detectBlock(page.text, 200, target, target.href !== url.href);
+  detectBlock(
+    page.text,
+    200,
+    target,
+    target.href !== url.href,
+    page.text.length,
+  );
   if (apacheOrNginxStatus.test(page.text))
     throw new Failure(page.text.includes("404") ? "http_404" : "http_410");
   return { text: page.text, title: page.title, url: target.href, status: 200 };

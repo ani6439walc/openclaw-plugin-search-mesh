@@ -105,13 +105,6 @@ it("uses session headers, Markdown discovery, batch URL dedup and detached feedb
         expect(args.queries).toEqual([
           {
             domain: "code",
-            sub_domain: "code.doc",
-            query: "topic",
-            max_results: 2,
-            sub_domain_params: { library: "" },
-          },
-          {
-            domain: "code",
             sub_domain: "code.qa",
             query: "topic",
             max_results: 2,
@@ -234,4 +227,82 @@ it("uses standard single search on failed vertical discovery and ignores scoring
   expect(
     (await createSearch()({ query: "fallback", mode: "tech" }, config)).results,
   ).toEqual([sample]);
+});
+
+it("reads subdomain and parameter tables, filtering before selecting a batch", async () => {
+  const markdown = [
+    "## Code Domain Capabilities",
+    "Sub-domain | Description | Required parameters",
+    "--- | --- | ---",
+    "| `code.doc` | Search pinned docs | `library` |",
+    "| `code.qa` | Search questions | — |",
+    "| `code.snippet` | Search code | |",
+    "### code.repo",
+    "| Parameter | Type | Required | Description |",
+    "| --- | --- | --- | --- |",
+    "| `repo` | string | Yes | Repository slug |",
+  ].join("\n");
+  const searchRequest = vi.fn();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (!url.includes("anysearch")) return jsonResponse({}, 429);
+      return mockMcp(init, (name, args) => {
+        if (name === "get_sub_domains")
+          return { content: [{ type: "text", text: markdown }] };
+        searchRequest(name, args);
+        return { structuredContent: { results: [sample] } };
+      });
+    }),
+  );
+  expect(
+    (await createSearch()({ query: "docs", mode: "tech" }, config)).results,
+  ).toEqual([sample]);
+  expect(searchRequest).toHaveBeenCalledExactlyOnceWith("batch_search", {
+    queries: ["code.qa", "code.snippet"].map((sub_domain) => ({
+      domain: "code",
+      sub_domain,
+      query: "docs",
+      max_results: 5,
+    })),
+  });
+});
+
+it("rediscovers immediately after an empty result and uses generic search if required parameters are unavailable", async () => {
+  const discovery = vi
+    .fn()
+    .mockReturnValueOnce({ structuredContent: { sub_domains: [] } })
+    .mockReturnValueOnce({
+      structuredContent: {
+        sub_domains: [
+          {
+            name: "code.doc",
+            parameters: [{ name: "library", required: true }],
+          },
+        ],
+      },
+    });
+  const searchRequest = vi.fn();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (!url.includes("anysearch")) return jsonResponse({}, 429);
+      return mockMcp(init, (name, args) => {
+        if (name === "get_sub_domains") return discovery();
+        searchRequest(name, args);
+        return { structuredContent: { results: [sample] } };
+      });
+    }),
+  );
+  const search = createSearch();
+  for (const query of ["first", "second"]) {
+    expect((await search({ query, mode: "tech" }, config)).results).toEqual([
+      sample,
+    ]);
+  }
+  expect(discovery).toHaveBeenCalledTimes(2);
+  expect(searchRequest.mock.calls).toEqual([
+    ["search", { query: "first", max_results: 5 }],
+    ["search", { query: "second", max_results: 5 }],
+  ]);
 });

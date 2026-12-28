@@ -28,7 +28,8 @@ export const searchModes = [
 ] as const;
 export const freshnessOptions = ["day", "week", "month", "any"] as const;
 type Mode = (typeof searchModes)[number];
-type Freshness = (typeof freshnessOptions)[number];
+export const providerFreshnessOptions = [...freshnessOptions, "year"] as const;
+type Freshness = (typeof providerFreshnessOptions)[number];
 type Search = {
   query: string;
   count: number;
@@ -119,9 +120,13 @@ async function firecrawl(
       : mode === "academic"
         ? ["research"]
         : undefined;
-  const tbs = { day: "qdr:d", week: "qdr:w", month: "qdr:m", any: undefined }[
-    freshness
-  ];
+  const tbs = {
+    day: "qdr:d",
+    week: "qdr:w",
+    month: "qdr:m",
+    year: "qdr:y",
+    any: undefined,
+  }[freshness];
   const source = mode === "news" || mode === "images" ? mode : "web";
   const response = await json(
     await post(
@@ -224,12 +229,13 @@ export function createSearch() {
     args: Record<string, unknown>,
     settings: Settings,
     parent?: AbortSignal,
+    freshnessValues: readonly Freshness[] = freshnessOptions,
   ): Promise<SearchOutput> => {
     parent?.throwIfAborted();
     const query = text(args.query);
     if (!query) throw new Failure("missing_query");
     const mode = choice(args.mode, searchModes, "general");
-    const freshness = choice(args.freshness, freshnessOptions, "any");
+    const freshness = choice(args.freshness, freshnessValues, "any");
     const count = positiveInt(args.count, 5, 10);
     const search = { query, count, mode, freshness };
     const key = JSON.stringify(search);

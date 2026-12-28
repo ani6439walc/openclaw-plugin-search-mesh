@@ -177,9 +177,10 @@ export async function bodyText(
 export async function request(
   url: string | URL,
   init: RequestInit,
+  allowErrorResponse = false,
 ): Promise<Response> {
   const response = await fetch(url, { ...init, redirect: "error" });
-  if (!response.ok) {
+  if (!response.ok && !allowErrorResponse) {
     void response.body?.cancel().catch(() => {});
     throw new Failure(`http_${response.status}`);
   }
@@ -191,13 +192,18 @@ export function post(
   body: unknown,
   signal: AbortSignal,
   headers: Record<string, string>,
+  allowErrorResponse = false,
 ) {
-  return request(url, {
-    method: "POST",
-    body: JSON.stringify(body),
-    signal,
-    headers: { "content-type": "application/json", ...headers },
-  });
+  return request(
+    url,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal,
+      headers: { "content-type": "application/json", ...headers },
+    },
+    allowErrorResponse,
+  );
 }
 
 export async function json(response: Response, secret = "") {
