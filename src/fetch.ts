@@ -28,9 +28,9 @@ const apacheOrNginxStatus = /^\s*(?:404\s+not found|410\s+gone)\s*$/i;
 const spa = /__NEXT_DATA__|\bid=["'](?:root|app|__next)["']|enable javascript/i;
 const loginPath = /\/(?:sign[-_]?in|log[-_]?in|authenticate)(?:\/|$)/i;
 const authGate =
-  /^(?:(?:to (?:continue|view [\w ]+),\s*)?(?:please\s+)?(?:sign[ -]?in|log[ -]?in|subscribe) to (?:continue|read|view|access)\b|you (?:must|need to) (?:be (?:signed[ -]?in|logged[ -]?in|authenticated)|sign[ -]?in|log[ -]?in|authenticate)\b|(?:authentication|a subscription) is required to (?:continue|read|view|access)\b)/i;
+  /^(?:(?:to (?:continue|view [\w ]+), ?)?(?:please )?(?:sign[ -]?in|log[ -]?in|subscribe) to (?:continue|read|view|access)\b|you (?:must|need to) (?:be (?:signed[ -]?in|logged[ -]?in|authenticated)|sign[ -]?in|log[ -]?in|authenticate)\b|(?:authentication|a subscription) is required to (?:continue|read|view|access)\b)/i;
 const captchaGate =
-  /^(?:(?:please\s+)?(?:verify|confirm|prove) (?:that )?you(?: are |['’]re )(?:a human|human|not a robot)\b|(?:please\s+)?(?:complete|pass) (?:the |a )?(?:(?:browser|security|human|robot) (?:check|verification|challenge)|captcha)\b|(?:human|browser|security) verification (?:is )?required\b)/i;
+  /^(?:(?:please )?(?:verify|confirm|prove) (?:that )?you(?: are |['’]re )(?:a human|human|not a robot)\b|(?:please )?(?:complete|pass) (?:the |a )?(?:(?:browser|security|human|robot) (?:check|verification|challenge)|captcha)\b|(?:human|browser|security) verification (?:is )?required\b)/i;
 const challengeGuidance =
   /\benable javascript and cookies (?:to continue|so your browser can complete (?:this |the )?verification)\b/i;
 const wallExplanation =
@@ -443,6 +443,20 @@ function normalizeMarkdownListPrefixes(content: string): string {
   return content.replace(/^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+/gm, "");
 }
 
+function foldWhitespace(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
+}
+
+function normalizeWallText(value: string): string {
+  const lines: string[] = [];
+  for (const raw of value.split("\n")) {
+    const line = foldWhitespace(raw);
+    // Preserve paragraph boundaries without repeatedly searching newline runs.
+    if (line || lines.at(-1)) lines.push(line);
+  }
+  return lines.join("\n").trimEnd();
+}
+
 type PageAssessment =
   | { kind: "readable" | "unresolved_wall" }
   | { kind: "wall"; reason: "login_wall_detected" | "captcha_detected" };
@@ -464,21 +478,20 @@ function classifyPage(
   // Remote full HTML has no separate Readability view. Keep collecting prose
   // within the response budget while structural evidence stays prefix-bound.
   const page = projectMarkup(body, !htmlSyntax, htmlSyntax && !html);
-  const content = htmlSyntax
-    ? page.text
-    : normalizeMarkdownListPrefixes(page.text);
-  const title = extractorTitle || page.title;
-  const proseText = articleProse ?? content;
-  const paragraphs = proseText
-    .split(/\n\s*\n/)
-    .map((part) => part.trim())
-    .filter(Boolean);
+  const content = normalizeWallText(
+    htmlSyntax ? page.text : normalizeMarkdownListPrefixes(page.text),
+  );
+  const title = foldWhitespace(extractorTitle || page.title);
+  const extracted =
+    articleProse === undefined ? undefined : normalizeWallText(articleProse);
+  const proseText = extracted ?? content;
+  const paragraphs = proseText.split("\n\n");
   const prose: number[] = [];
 
   for (const paragraph of paragraphs) {
-    const heading = !htmlSyntax && /^#{1,6}\s+/.test(paragraph);
+    const heading = !htmlSyntax && /^#{1,6} /.test(paragraph);
     let independent = 0;
-    for (const sentence of paragraph.split(/(?<=[.!?])\s+|\n+/)) {
+    for (const sentence of paragraph.split(/(?<=[.!?]) |\n/)) {
       const line = sentence.trim();
       if (
         !heading &&
@@ -501,28 +514,32 @@ function classifyPage(
   if (!accessDenied && readable) return { kind: "readable" };
 
   const evidence =
-    articleProse === undefined ? content : `${content}\n${articleProse}`;
+    extracted === undefined ? content : `${content}\n${extracted}`;
   const lines = evidence
-    .split(/(?<=[.!?])\s+|\n+/)
+    .split(/(?<=[.!?]) |\n/)
     .map((line) =>
-      htmlSyntax ? line.trim() : line.trim().replace(/^#{1,6}\s+/, ""),
+      htmlSyntax ? line.trim() : line.trim().replace(/^#{1,6} /, ""),
     );
   const auth =
     lines.some((line) => authGate.test(line)) || authGate.test(title);
   const challenge =
     lines.some((line) => captchaGate.test(line)) ||
-    captchaGate.test(title.trim()) ||
-    /^are you (?:a )?robot\s*\?$/i.test(title.trim());
-  const shellReference =
-    /(?:^|\n)\s*(?:[#*-]+\s*)?(?:cf-chl-[\w-]+|__cf_chl_[\w-]+|(?:window\.)?_cf_chl_opt\s*=|\/cdn-cgi\/challenge-platform\/)/i.test(
-      content,
-    );
+    captchaGate.test(title) ||
+    /^are you (?:a )?robot ?\?$/i.test(title);
+  const contentLines = content.split("\n");
+  const shellReference = contentLines.some((line) =>
+    /^(?:[#*-]+ ?)?(?:cf-chl-[\w-]|__cf_chl_[\w-]|(?:window\.)?_cf_chl_opt ?=|\/cdn-cgi\/challenge-platform\/)/i.test(
+      line,
+    ),
+  );
   const shellHeading =
-    /(?:^|\n)\s*(?:#+\s*)?(?:just a moment|attention required|checking your browser)[.!…]*(?:\s*\|\s*cloudflare)?\s*(?:\n|$)/i;
-  const heading = shellHeading.test(content) || shellHeading.test(title);
+    /^(?:#+ ?)?(?:just a moment|attention required|checking your browser)[.!…]*(?: ?\| ?cloudflare)?$/i;
+  const heading =
+    contentLines.some((line) => shellHeading.test(line)) ||
+    shellHeading.test(title);
   const guidance = challengeGuidance.test(content);
   const provider =
-    /\b(?:cloudflare ray id\s*[:：]|cloudflare turnstile challenge\b)/i.test(
+    /\b(?:cloudflare ray id ?[:：]|cloudflare turnstile challenge\b)/i.test(
       content,
     );
   const marker = shellReference || page.shellMarker;
@@ -546,8 +563,10 @@ function classifyPage(
     runtime ||
     widget ||
     /\b(?:captcha|recaptcha|hcaptcha|turnstile|cloudflare)\b/i.test(content) ||
-    /(?:^|\n)\s*(?:#+\s*)?(?:access denied|authentication required|security check|checking access)[.!…]*\s*(?:\n|$)/i.test(
-      content,
+    contentLines.some((line) =>
+      /^(?:#+ ?)?(?:access denied|authentication required|security check|checking access)[.!…]*$/i.test(
+        line,
+      ),
     )
   ) {
     return { kind: "unresolved_wall" };
@@ -582,7 +601,7 @@ function extractHtml(html: string) {
   }
   return {
     text: (parsed.textContent ?? parsed.documentElement?.textContent ?? "")
-      .replace(/\n[ \t]*\n(?:\s*\n)*/g, "\n\n")
+      .replace(/\n[ \t]*\n(?:[^\S\n]*\n)*/g, "\n\n")
       .trim(),
     title: article.title ?? "",
     prose,

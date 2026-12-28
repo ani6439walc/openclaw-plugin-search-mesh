@@ -1494,3 +1494,56 @@ it.each(
     });
   },
 );
+
+const remoteWhitespace = "\n".repeat(100_000) + " \t".repeat(240_000);
+
+const whitespaceWalls = [
+  {
+    kind: "thin whitespace shell",
+    title: "Just a moment...",
+    body: `<main>${remoteWhitespace}Please wait.</main>`,
+    status: "error",
+    reason: "unresolved_wall",
+  },
+  {
+    kind: "blank lines without a shell",
+    title: "Index",
+    body: `<main>${remoteWhitespace}No entries.</main>`,
+    status: "ok",
+    reason: undefined,
+  },
+  {
+    kind: "spaced login instruction",
+    title: "Customer portal",
+    body: `<main>${remoteWhitespace}<p>Sign${" ".repeat(100_000)}in to continue viewing this page.</p></main>`,
+    status: "auth_required",
+    reason: "login_wall_detected",
+  },
+  {
+    kind: "active challenge with padded heading",
+    title: "",
+    body: `<main><div class="cf-turnstile"></div>${remoteWhitespace}<h1>Just a moment!${" ".repeat(100_000)}| Cloudflare</h1></main>`,
+    status: "captcha_blocked",
+    reason: "captcha_detected",
+  },
+] as const;
+
+it.each(
+  extractors.flatMap((engine) =>
+    whitespaceWalls.map((sample) => ({ engine, ...sample })),
+  ),
+)(
+  "classifies $kind from $engine without rescanning whitespace",
+  async ({ engine, body, title, status, reason }) => {
+    const markup = `<!doctype html><html><head><title>${title}</title></head><body>${body}</body></html>`;
+    mockExtractor(engine, markup, title);
+    const start = performance.now();
+    const result = await runFetch({ url, mode: "render" }, config);
+    expect(performance.now() - start).toBeLessThan(750);
+    expect(result).toMatchObject(reason ? { status, reason } : { status });
+    expect(result.fallback_trace).toContainEqual({
+      engine,
+      status: reason ?? "ok",
+    });
+  },
+);
