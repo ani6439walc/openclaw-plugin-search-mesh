@@ -1575,16 +1575,19 @@ it.each(
 
 it.each(
   extractors.flatMap((engine) =>
-    ["\n: cf123abc", "\n:\ncf123abc"].map((suffix) => ({ engine, suffix })),
+    [
+      { format: "wrapped colon", label: "Cloudflare Ray ID\n: cf123abc" },
+      { format: "wrapped value", label: "Cloudflare Ray ID\n:\ncf123abc" },
+      {
+        format: "bold label",
+        label: "**Cloudflare Ray ID:** 90f3a12b4c5d6e7f",
+      },
+    ].map((sample) => ({ engine, ...sample })),
   ),
 )(
-  "recognizes a wrapped Ray ID as corroborating shell evidence from $engine",
-  async ({ engine, suffix }) => {
-    mockExtractor(
-      engine,
-      `Please wait.\n\nCloudflare Ray ID${suffix}`,
-      "Just a moment...",
-    );
+  "recognizes a Ray ID with $format as corroborating shell evidence from $engine",
+  async ({ engine, label }) => {
+    mockExtractor(engine, `Please wait.\n\n${label}`, "Just a moment...");
     expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
       status: "captcha_blocked",
       reason: "captcha_detected",

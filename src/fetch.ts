@@ -541,7 +541,7 @@ function classifyPage(
     titleLines.split("\n").some((line) => shellHeading.test(line));
   const guidance = challengeGuidance.test(content);
   const provider =
-    /\b(?:cloudflare ray id[ \n]?[:：][ \n]?[a-f\d]+\b|cloudflare turnstile challenge\b)/i.test(
+    /\b(?:cloudflare ray id[ \n]?[:：]|cloudflare turnstile challenge\b)/i.test(
       content,
     );
   const marker = shellReference || page.shellMarker;
