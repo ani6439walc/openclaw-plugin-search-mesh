@@ -85,8 +85,10 @@ function actionPath(value: string | undefined): string {
   return `/${(value ?? "").trim().split(/[?#]/, 1)[0]}`;
 }
 
-function projectMarkup(body: string) {
-  const html = body.slice(0, markupBudget);
+type HtmlRegion = (start: number, end: number, preserve: boolean) => void;
+
+function projectMarkup(body: string, onRegion?: HtmlRegion) {
+  const html = onRegion ? body : body.slice(0, markupBudget);
   const lower = html.replace(/[A-Z]/g, (char) => char.toLowerCase());
   let cursor = 0;
   let activeForm: Form | undefined;
@@ -99,11 +101,13 @@ function projectMarkup(body: string) {
   let challengeRuntime = false;
   const visible: string[] = [];
   let title = "";
+  let inertStart = 0;
+  let rawRegion: { start: number; preserve: boolean } | undefined;
 
   // Each scan consumes the tag or its attributes before moving on.
   while (cursor < html.length) {
     const next = html.indexOf("<", cursor);
-    if (inert.length === 0 && cursor !== next) {
+    if (!onRegion && inert.length === 0 && cursor !== next) {
       visible.push(html.slice(cursor, next === -1 ? undefined : next));
     }
     if (next === -1) break;
@@ -113,6 +117,7 @@ function projectMarkup(body: string) {
       const end = html.indexOf("-->", start + 4);
       if (end === -1) break;
       cursor = end + 3;
+      if (inert.length === 0) onRegion?.(start, cursor, false);
       continue;
     }
 
@@ -148,7 +153,10 @@ function projectMarkup(body: string) {
       while (cursor < html.length && htmlWhitespace.includes(html[cursor]))
         cursor++;
       const keep =
-        inspectedAttributes.has(attribute) && !Object.hasOwn(attrs, attribute);
+        (onRegion
+          ? attribute === "type"
+          : inspectedAttributes.has(attribute)) &&
+        !Object.hasOwn(attrs, attribute);
       if (html[cursor] !== "=") {
         if (keep) attrs[attribute] = "";
         continue;
@@ -178,12 +186,17 @@ function projectMarkup(body: string) {
     }
     if (html[cursor] !== ">") continue;
     cursor++;
+    if (rawRegion) {
+      onRegion?.(rawRegion.start, cursor, rawRegion.preserve);
+      rawRegion = undefined;
+    }
     if (
+      !onRegion &&
       inert.length === 0 &&
       /^(?:p|div|section|article|h[1-6]|br|li)$/.test(tag)
     )
       visible.push("\n");
-    if (inert.length === 0) {
+    if (!onRegion && inert.length === 0) {
       if (tag === "form") {
         if (closing && activeForm) activeForm.closed = true;
         activeForm = closing
@@ -234,12 +247,15 @@ function projectMarkup(body: string) {
         end = lower.indexOf(endTag, end + endTag.length);
       }
       if (inert.length === 0) {
-        if (tag === "title" && !title) {
-          title = html.slice(cursor, end === -1 ? undefined : end).trim();
-        } else if (
+        const executable =
           tag === "script" &&
-          executableScriptType.test((attrs.type ?? "").trim())
-        ) {
+          executableScriptType.test((attrs.type ?? "").trim());
+        if (onRegion && end !== -1) {
+          rawRegion = { start, preserve: executable || tag === "title" };
+        }
+        if (!onRegion && tag === "title" && !title) {
+          title = html.slice(cursor, end === -1 ? undefined : end).trim();
+        } else if (!onRegion && executable) {
           challengeRuntime ||=
             /\/cdn-cgi\/challenge-platform\//.test(attrs.src ?? "") ||
             /\b(?:window\.)?_cf_chl_opt\b\s*=/.test(
@@ -250,8 +266,13 @@ function projectMarkup(body: string) {
       if (end === -1) break;
       cursor = end;
     } else if (inertTags.has(tag)) {
-      if (!closing) inert.push(tag);
-      else if (inert.at(-1) === tag) inert.pop();
+      if (!closing) {
+        if (inert.length === 0) inertStart = start;
+        inert.push(tag);
+      } else if (inert.at(-1) === tag) {
+        inert.pop();
+        if (inert.length === 0) onRegion?.(inertStart, cursor, false);
+      }
     }
   }
   for (const [id, linked] of external) {
@@ -303,21 +324,29 @@ function recordControl(
 }
 
 function removeCodeSpans(paragraph: string): string {
-  const ticks = [...paragraph.matchAll(/(?<![\\\x60])\x60+/g)];
+  const ticks = [...paragraph.matchAll(/\x60+/g)];
   const nextBySize = new Map<number, number>();
   const closing = new Map<number, number>();
+  const escaped = new Set<number>();
   for (let i = ticks.length - 1; i >= 0; i--) {
-    const size = ticks[i][0].length;
-    const next = nextBySize.get(size);
+    const tick = ticks[i];
+    let before = tick.index;
+    while (before > 0 && paragraph[before - 1] === "\\") before--;
+    const escapeLength = (tick.index - before) % 2;
+    if (escapeLength) escaped.add(i);
+    const length = tick[0].length;
+    const next = nextBySize.get(length - escapeLength);
     if (next !== undefined) closing.set(i, next);
-    nextBySize.set(size, i);
+    // A backslash within a code span does not escape its closing delimiter.
+    nextBySize.set(length, i);
   }
   let cursor = 0;
   const parts: string[] = [];
   for (let i = 0; i < ticks.length; i++) {
     const end = closing.get(i);
     if (end === undefined) continue;
-    parts.push(paragraph.slice(cursor, ticks[i].index), " ");
+    const begin = ticks[i].index + Number(escaped.has(i));
+    parts.push(paragraph.slice(cursor, begin), " ");
     cursor = ticks[end].index + ticks[end][0].length;
     i = end;
   }
@@ -331,12 +360,16 @@ function removeMarkdownExamples(markdown: string): string {
     .split(/\r?\n/)
     .map((line) => {
       // Only a matching fence delimiter closes a multiline code example.
-      const delimiter = /^ {0,3}(\x60{3,}|~{3,})/.exec(line)?.[1];
+      const fenceLine = /^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(line);
+      const delimiter = fenceLine?.[1];
+      const suffix = fenceLine?.[2] ?? "";
       if (fence) {
-        if (delimiter?.startsWith(fence) && line.trim() === delimiter)
-          fence = "";
+        if (delimiter?.startsWith(fence) && /^[ \t]*$/.test(suffix)) fence = "";
         return "";
       }
+      const opening =
+        delimiter &&
+        (!delimiter.startsWith("\x60") || !suffix.includes("\x60"));
       const quoted = /^ {0,3}>[ \t]?(.*)/.exec(line);
       if (quoted) {
         quoteParagraph = quoted[1].trim().length > 0;
@@ -345,12 +378,12 @@ function removeMarkdownExamples(markdown: string): string {
       if (
         quoteParagraph &&
         line.trim() &&
-        !delimiter &&
+        !opening &&
         !/^ {0,3}(?:#{1,6}\s|[-*+]\s|\d+\.\s|<)/.test(line)
       )
         return "";
       quoteParagraph = false;
-      if (delimiter) {
+      if (opening) {
         fence = delimiter;
         return "";
       }
@@ -364,14 +397,38 @@ function removeMarkdownExamples(markdown: string): string {
     .join("");
 }
 
+const htmlMarkup =
+  /<(?:!--|\/?(?:!doctype|html|head|body|main|article|section|p|h[1-6]|title|div|script|form|code|pre|blockquote|template|noscript|textarea|style)\b)/i;
+
 function projectPage(body: string, html: boolean) {
-  const text = html ? body : removeMarkdownExamples(body);
-  const markup =
-    html ||
-    /<(?:!--|\/?(?:!doctype|html|head|body|main|article|section|p|h[1-6]|title|div|script|form|code|pre|blockquote|template|noscript|textarea|style)\b)/i.test(
-      text,
-    );
-  return markup ? projectMarkup(text) : { text };
+  if (html) {
+    const page = projectMarkup(body);
+    return { ...page, text: removeMarkdownExamples(page.text) };
+  }
+  if (!htmlMarkup.test(body)) return { text: removeMarkdownExamples(body) };
+
+  // Hide HTML raw text while parsing Markdown, then inspect only the active markup
+  // that remains. Executable scripts and titles survive as opaque tokens.
+  const source = body.replaceAll("\0", "");
+  const retained: string[] = [];
+  const parts: string[] = [];
+  let cursor = 0;
+  projectMarkup(source, (start, end, preserve) => {
+    parts.push(source.slice(cursor, start));
+    if (preserve) {
+      parts.push(`\0${retained.length}\0`);
+      retained.push(source.slice(start, end));
+    } else {
+      parts.push(" ");
+    }
+    cursor = end;
+  });
+  parts.push(source.slice(cursor));
+  const active = removeMarkdownExamples(parts.join("")).replace(
+    /\0(\d+)\0/g,
+    (_, index: string) => retained[Number(index)],
+  );
+  return htmlMarkup.test(active) ? projectMarkup(active) : { text: active };
 }
 
 type PageAssessment =
@@ -385,6 +442,7 @@ function classifyPage(
   redirected: boolean,
   extractorTitle = "",
   html = false,
+  articleProse?: string,
 ): PageAssessment {
   const accessDenied = status === 401 || status === 403;
   const authRoute =
@@ -393,7 +451,8 @@ function classifyPage(
   const page = projectPage(body, html);
   const content = page.text;
   const title = extractorTitle || ("title" in page ? page.title : "");
-  const paragraphs = content
+  const proseText = articleProse ?? content;
+  const paragraphs = proseText
     .split(/\n\s*\n/)
     .map((part) => part.trim())
     .filter(Boolean);
@@ -422,22 +481,22 @@ function classifyPage(
   const substantialParagraphs = prose.filter((length) => length >= 60).length;
   const readable =
     proseLength >= 200 &&
-    (proseLength >= content.length / 2 || substantialParagraphs >= 2);
+    (proseLength >= proseText.length / 2 || substantialParagraphs >= 2);
 
   // Keep educational material, even when it quotes the same instructions as a gate.
   if (!accessDenied && readable) return { kind: "readable" };
 
-  const lines = content
+  const evidence =
+    articleProse === undefined ? content : `${content}\n${articleProse}`;
+  const lines = evidence
     .split(/(?<=[.!?])\s+|\n+/)
     .map((line) => line.trim().replace(/^#{1,6}\s+|^[-*]\s+/, ""));
   const auth =
     lines.some((line) => authGate.test(line)) || authGate.test(title);
   const challenge =
     lines.some((line) => captchaGate.test(line)) ||
-    captchaGate.test(title) ||
-    /^(?:attention required|just a moment)[.!…]*\s*\|\s*cloudflare$/i.test(
-      title.trim(),
-    );
+    captchaGate.test(title.trim()) ||
+    /^are you (?:a )?robot\s*\?$/i.test(title.trim());
   const shellReference =
     /(?:^|\n)\s*(?:[#*-]+\s*)?(?:cf-chl-[\w-]+|__cf_chl_[\w-]+|(?:window\.)?_cf_chl_opt\s*=|\/cdn-cgi\/challenge-platform\/)/i.test(
       content,
@@ -493,7 +552,8 @@ function extractHtml(html: string) {
     charThreshold: 200,
     maxElemsToParse: 20_000,
   }).parse();
-  if (!article?.content) return { text: "", title: "" };
+  if (!article?.content) return { text: "", title: "", prose: undefined };
+  const prose = removeMarkdownExamples(projectMarkup(article.content).text);
   const parsed = parseHTML(article.content).document;
   for (const heading of parsed.querySelectorAll("h1,h2,h3,h4,h5,h6")) {
     heading.prepend(`${"#".repeat(Number(heading.localName.slice(1)))} `);
@@ -509,6 +569,7 @@ function extractHtml(html: string) {
       .replace(/\n[ \t]*\n(?:\s*\n)*/g, "\n\n")
       .trim(),
     title: article.title ?? "",
+    prose,
   };
 }
 
@@ -543,7 +604,7 @@ async function direct(url: URL, signal: AbortSignal): Promise<Page> {
       );
       throw new Failure(`http_${response.status}`);
     }
-    let article: { text: string; title: string };
+    let article: { text: string; title: string; prose?: string };
     try {
       article = html ? extractHtml(body) : { text: body.trim(), title: "" };
     } catch {
@@ -570,6 +631,7 @@ async function direct(url: URL, signal: AbortSignal): Promise<Page> {
       target.href !== url.href,
       undefined,
       html,
+      article.prose,
     );
     if (article.text.length < 200)
       throw new Failure(spa.test(body) ? "spa_shell" : "insufficient_content");

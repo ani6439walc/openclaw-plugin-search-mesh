@@ -1113,6 +1113,21 @@ const captchaTitles = [
   },
   {
     title: "Attention Required! | Cloudflare",
+    status: "error",
+    reason: "unresolved_wall",
+  },
+  {
+    title: "Complete the CAPTCHA",
+    status: "captcha_blocked",
+    reason: "captcha_detected",
+  },
+  {
+    title: "Are you a robot?",
+    status: "captcha_blocked",
+    reason: "captcha_detected",
+  },
+  {
+    title: "Human verification required",
     status: "captcha_blocked",
     reason: "captcha_detected",
   },
@@ -1162,6 +1177,148 @@ it.each(extractors)(
     expect(result.fallback_trace).toContainEqual({
       engine,
       status: "unresolved_wall",
+    });
+  },
+);
+
+it.each(extractors)(
+  "retains $engine prose after JSON script data containing a fence opener",
+  async (engine) => {
+    const content = [
+      '<script type="application/json">',
+      '{ "sample": "`" }',
+      "```",
+      "</script>",
+      "",
+      article.trim(),
+    ].join("\n");
+    mockExtractor(engine, content, "Verify you are human");
+    expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+      status: "ok",
+      engine_used: engine,
+      text: expect.stringContaining(article.trim()),
+    });
+  },
+);
+
+it.each(extractors)(
+  "removes a double-backtick challenge example from $engine without discarding surrounding prose",
+  async (engine) => {
+    const start = "The experimental results are available online.";
+    const end = "Additional information appears in the appendix.";
+    const content = `${start} \`\`captcha \` and <script>window._cf_chl_opt = {};</script>\`\` ${end}`;
+    mockExtractor(engine, content);
+    expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+      status: "ok",
+      engine_used: engine,
+      text: expect.stringContaining(start),
+    });
+    const thinGate = `Verify you are human.\n\n\`\`${exampleProse}\`\``;
+    mockExtractor(engine, thinGate);
+    expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+      status: "captcha_blocked",
+    });
+  },
+);
+
+it.each([
+  [
+    "longer closing backtick fence",
+    "````text",
+    ["```", "~~~~", "`````"],
+    article.trim(),
+    "ok",
+  ],
+  [
+    "longer closing tilde fence",
+    "~~~~text",
+    ["~~~", "`````", "~~~~~"],
+    article.trim(),
+    "ok",
+  ],
+  [
+    "unclosed backtick fence",
+    "````text",
+    ["```", "~~~~"],
+    "",
+    "captcha_blocked",
+  ],
+  ["unclosed tilde fence", "~~~~text", ["~~~", "`````"], "", "captcha_blocked"],
+] as const)("respects a %s", async (_kind, open, delimiters, tail, status) => {
+  const content = [
+    "Verify you are human.",
+    "",
+    open,
+    ...delimiters.flatMap((delimiter) => [exampleProse, delimiter]),
+    "",
+    tail,
+  ].join("\n");
+  mockExtractor("firecrawl", content);
+  expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+    status,
+  });
+});
+
+it("preserves prose after an unmatched backtick run", async () => {
+  const content = `The report begins with \`\`\`a literal delimiter. ${article}`;
+  mockExtractor("firecrawl", content, "Verify you are human");
+  expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+    status: "ok",
+    engine_used: "firecrawl",
+    text: content.trim(),
+  });
+});
+
+it("scores extracted article prose beyond the bounded direct markup scan", async () => {
+  const assets = "/* generated stylesheet */\n".repeat(12_000);
+  const content = `<html><head><title>Verify you are human</title><style>${assets}</style></head><body><article><h1>Field report</h1><p>${article}</p><pre>Verify you are human.</pre></article></body></html>`;
+  expect(assets.length).toBeGreaterThan(200 * 1024);
+  direct(content);
+  expect(await runFetch({ url, mode: "fast" }, keyless)).toMatchObject({
+    status: "ok",
+    engine_used: "direct",
+    text: expect.stringContaining("The report"),
+  });
+});
+
+it("falls back from a Cloudflare-branded waiting title in the absence of corroboration", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (endpoint: string, init?: RequestInit) => {
+      if (endpoint.includes("firecrawl"))
+        return jsonResponse({
+          data: {
+            markdown: "Please wait.",
+            metadata: { title: "Attention Required! | Cloudflare" },
+          },
+        });
+      return mockMcp(init, () => ({
+        structuredContent: { content: article, url },
+      }));
+    }),
+  );
+  expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+    status: "ok",
+    engine_used: "anysearch",
+    fallback_trace: [
+      { engine: "firecrawl", status: "unresolved_wall" },
+      { engine: "anysearch", status: "ok" },
+    ],
+  });
+});
+
+it.each(extractors)(
+  "isolates backticks in valid %s JSON data from an unmatched outer backtick",
+  async (engine) => {
+    const data = JSON.stringify({ example: "`" });
+    mockExtractor(
+      engine,
+      `<script type="application/json">${data}</script> ${article} \``,
+      "Verify you are human",
+    );
+    expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+      status: "ok",
+      engine_used: engine,
     });
   },
 );
