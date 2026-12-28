@@ -1,15 +1,15 @@
 {
-  "id": "web-router",
-  "name": "Web Router",
+  "id": "search-mesh",
+  "name": "Search Mesh",
   "description": "Fallback routing for web search and page extraction.",
   "categories": ["web"],
   "activation": {
     "onStartup": false
   },
   "contracts": {
-    "webSearchProviders": ["web-router"],
-    "webFetchProviders": ["web-router"],
-    "tools": ["web_router_search", "web_router_fetch"]
+    "webSearchProviders": ["search-mesh"],
+    "webFetchProviders": ["search-mesh"],
+    "tools": ["search_mesh_search", "search_mesh_fetch"]
   },
   "uiHints": {
     "geminiApiKey": {

@@ -23,14 +23,14 @@ it("registers credential-optional SDK providers and two independent tool schemas
   };
   entry.register(api as unknown as OpenClawPluginApi);
   expect(api.registerWebSearchProvider).toHaveBeenCalledWith(
-    expect.objectContaining({ id: "web-router", requiresCredential: false }),
+    expect.objectContaining({ id: "search-mesh", requiresCredential: false }),
   );
   expect(api.registerWebFetchProvider).toHaveBeenCalledWith(
-    expect.objectContaining({ id: "web-router", requiresCredential: false }),
+    expect.objectContaining({ id: "search-mesh", requiresCredential: false }),
   );
   expect(api.registerTool.mock.calls.map(([tool]) => tool.name)).toEqual([
-    "web_router_search",
-    "web_router_fetch",
+    "search_mesh_search",
+    "search_mesh_fetch",
   ]);
   expect(
     api.registerTool.mock.calls[0][0].parameters.properties.mode.anyOf,
@@ -50,7 +50,7 @@ it("honors limited registration modes and web tool enable flags", () => {
   };
   entry.register(api as unknown as OpenClawPluginApi);
   expect(api.registerTool.mock.calls.map(([tool]) => tool.name)).toEqual([
-    "web_router_search",
+    "search_mesh_search",
   ]);
   expect(api.registerWebSearchProvider).toHaveBeenCalledTimes(1);
   expect(api.registerWebFetchProvider).toHaveBeenCalledTimes(1);
@@ -58,16 +58,16 @@ it("honors limited registration modes and web tool enable flags", () => {
 
 it("resolves OpenClaw env SecretRefs before falling back to the backend env key", async () => {
   vi.stubEnv("GEMINI_API_KEY", "fake-env-fallback");
-  vi.stubEnv("WEB_ROUTER_TEST_REF", "fake-ref-value");
+  vi.stubEnv("SEARCH_MESH_TEST_REF", "fake-ref-value");
   const cfg = settings({
     plugins: {
       entries: {
-        "web-router": {
+        "search-mesh": {
           config: {
             geminiApiKey: {
               source: "env",
               provider: "default",
-              id: "WEB_ROUTER_TEST_REF",
+              id: "SEARCH_MESH_TEST_REF",
             },
           },
         },
@@ -75,7 +75,7 @@ it("resolves OpenClaw env SecretRefs before falling back to the backend env key"
     },
   });
   expect(await cfg.key("geminiApiKey")).toBe("fake-ref-value");
-  vi.stubEnv("WEB_ROUTER_TEST_REF", undefined);
+  vi.stubEnv("SEARCH_MESH_TEST_REF", undefined);
   expect(await cfg.key("geminiApiKey")).toBe("fake-env-fallback");
 });
 
@@ -116,7 +116,7 @@ function registerTools() {
     config: {
       plugins: {
         entries: {
-          "web-router": {
+          "search-mesh": {
             config: {
               geminiApiKey: "fake-provider-key",
               anySearchApiKey: "fake-provider-key",
@@ -213,7 +213,7 @@ it.each([
     if (markdown)
       expect(explicit.details.next_action).toEqual(expect.any(String));
     await expect(fetch.execute(args)).rejects.toThrow(
-      new Error(`web-router fetch failed: ${status} (${reason})`),
+      new Error(`search-mesh fetch failed: ${status} (${reason})`),
     );
   },
 );

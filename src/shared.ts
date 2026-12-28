@@ -62,7 +62,7 @@ export async function abortable<T>(
 }
 
 export function settings(config: Config) {
-  const values = config.plugins?.entries?.["web-router"]?.config ?? {};
+  const values = config.plugins?.entries?.["search-mesh"]?.config ?? {};
   return {
     geminiModel: text(values.geminiModel) || "gemini-2.5-flash",
     searxngUrl:

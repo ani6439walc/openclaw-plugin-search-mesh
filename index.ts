@@ -15,7 +15,7 @@ import {
 } from "./src/search.js";
 import { record, settings } from "./src/shared.js";
 
-const id = "web-router";
+const id = "search-mesh";
 const searchDescription =
   "Search the web with topic and freshness controls, a fallback trace, and citations.";
 const fetchDescription =
@@ -74,7 +74,7 @@ function provider(key: "geminiApiKey" | "firecrawlApiKey") {
   const credentialPath = `plugins.entries.${id}.config.${key}`;
   return {
     id,
-    label: "Web Router",
+    label: "Search Mesh",
     hint: "Routes through multiple backends with optional credentials.",
     requiresCredential: false,
     envVars: [],
@@ -105,7 +105,7 @@ function networkResult(
 
 export default definePluginEntry({
   id,
-  name: "Web Router",
+  name: "Search Mesh",
   description: "Fallback routing for web search and page extraction.",
   register(api: OpenClawPluginApi) {
     const full =
@@ -157,7 +157,7 @@ export default definePluginEntry({
               };
             }
             throw new Error(
-              `web-router fetch failed: ${output.status} (${output.reason})`,
+              `search-mesh fetch failed: ${output.status} (${output.reason})`,
             );
           },
         }),
@@ -166,8 +166,8 @@ export default definePluginEntry({
     if (discovery) return;
     if (api.config.tools?.web?.search?.enabled !== false)
       api.registerTool({
-        name: "web_router_search",
-        label: "Web Router Search",
+        name: "search_mesh_search",
+        label: "Search Mesh Search",
         resultContentSource: "network",
         description: searchDescription,
         parameters: searchParameters,
@@ -179,8 +179,8 @@ export default definePluginEntry({
       });
     if (api.config.tools?.web?.fetch?.enabled !== false)
       api.registerTool({
-        name: "web_router_fetch",
-        label: "Web Router Fetch",
+        name: "search_mesh_fetch",
+        label: "Search Mesh Fetch",
         resultContentSource: "network",
         description: fetchDescription,
         parameters: fetchParameters,
