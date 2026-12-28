@@ -132,7 +132,11 @@ type Parameter = {
   required: boolean;
   declaration: string | Record<string, unknown>;
 };
-type Subdomain = { name: string; parameters: Parameter[] };
+type Subdomain = {
+  name: string;
+  descriptions: string[];
+  parameters: Parameter[];
+};
 
 function markdownTables(markdown: string) {
   const tables: Record<string, string>[][] = [];
@@ -235,12 +239,7 @@ function parameterContract(parameter: Parameter): string | undefined {
   return unquoteMarkdown(text(declaration.type)).toLowerCase();
 }
 
-function parameterValue(
-  parameter: Parameter,
-  subdomain: string,
-  query: string,
-  count: number,
-) {
+function parameterValue(parameter: Parameter, query: string, count: number) {
   const contract = parameterContract(parameter);
   if (
     parameter.name === "query" &&
@@ -252,13 +251,16 @@ function parameterValue(
     ["number", "integer", "int"].includes(contract ?? "")
   )
     return count;
-  // This vendor route documents the fixed discovery mode used by image search.
-  if (
-    subdomain === "resource.image" &&
-    parameter.name === "type" &&
-    contract === ""
-  )
-    return "discover";
+}
+
+function hasAdditionalRequirements(description: string): boolean {
+  const content = unquoteMarkdown(description).replace(
+    /\b(?:no (?:additional |special )?(?:requirements|(?:inputs?|parameters?|arguments?) (?:are )?required)|(?:does not|doesn't) require [^.;]+|(?:input|query) (?:is|accepts) (?:an? )?(?:free[- ]text|natural[- ]language)(?: string| query)?)/gi,
+    "",
+  );
+  return /\b(?:requires?|required|mandatory|prerequisites?|must|needs?|necessary|only|limited to|restricted to|valid (?:ticker|symbol|url|id|date|region)|expects? (?:an? |the )?(?!free[- ]text|natural[- ]language)|(?:takes?|accepts?|uses?|supply|provide|enter|pass) (?:an? |the )?(?:ticker|stock symbol|symbol|url|id|identifier|date|region|structured (?:input|query))\b|(?:input|query) (?:format|pattern|syntax))\b/i.test(
+    content,
+  );
 }
 
 function discover(result: ToolResult, domain: string): Subdomain[] {
@@ -276,6 +278,7 @@ function discover(result: ToolResult, domain: string): Subdomain[] {
     .map(record)
     .map((row) => ({
       name: text(row.sub_domain ?? row.name),
+      descriptions: [text(row.description ?? row.purpose)],
       parameters: rows(row.parameters)
         .map(record)
         .map((parameter) => ({
@@ -292,6 +295,14 @@ function discover(result: ToolResult, domain: string): Subdomain[] {
     .slice(1)
     .map((section) => ({
       name: section.split(/\s/, 1)[0].replace(/[`*]/g, ""),
+      descriptions: [
+        section
+          .split(/\r?\n/)
+          .slice(1)
+          .join("\n")
+          .split(/^\s*(?:\*\*)?Parameters\b|^\s*[-*]\s+`|^\s*\|/im, 1)[0]
+          .trim(),
+      ],
       parameters: sectionParameters(section),
     }));
   const tableEntries = markdownTables(markdown).map((row) => {
@@ -307,17 +318,24 @@ function discover(result: ToolResult, domain: string): Subdomain[] {
     );
     return {
       name: unquoteMarkdown(row.subdomain ?? row.subdomainname ?? ""),
+      descriptions: [row.description ?? row.purpose ?? ""],
       parameters,
     };
   });
-  const found = new Map<string, Parameter[]>();
-  for (const { name, parameters } of named.length
-    ? named
-    : [...headingEntries, ...tableEntries]) {
-    if (!validName(name)) continue;
-    found.set(name, [...(found.get(name) ?? []), ...parameters]);
+  const found = new Map<string, Subdomain>();
+  const candidates = [...headingEntries, ...tableEntries];
+  const structuredNames = new Set(named.map(({ name }) => name));
+  for (const entry of [...named, ...candidates]) {
+    if (!validName(entry.name)) continue;
+    const existing = found.get(entry.name);
+    if (existing) {
+      existing.descriptions.push(...entry.descriptions);
+      existing.parameters.push(...entry.parameters);
+    } else if (!structuredNames.size || structuredNames.has(entry.name)) {
+      found.set(entry.name, entry);
+    }
   }
-  return [...found].map(([name, parameters]) => ({ name, parameters }));
+  return [...found.values()];
 }
 
 function markdownRows(markdown: string) {
@@ -451,6 +469,7 @@ export function createAnySearch() {
       );
       const queries = selected
         .flatMap((entry) => {
+          if (entry.descriptions.some(hasAdditionalRequirements)) return [];
           const required = entry.parameters.filter(
             (parameter) => parameter.required,
           );
@@ -458,7 +477,7 @@ export function createAnySearch() {
             (parameter) =>
               [
                 parameter.name,
-                parameterValue(parameter, entry.name, query, count),
+                parameterValue(parameter, query, count),
               ] as const,
           );
           if (pairs.some(([, value]) => value === undefined)) return [];
@@ -479,6 +498,8 @@ export function createAnySearch() {
         args = { queries };
       } else if (queries.length === 1) {
         args = queries[0];
+      } else if (mode === "images") {
+        return [];
       }
     }
     const result = await call(method, args);

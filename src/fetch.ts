@@ -25,39 +25,43 @@ import {
 
 export const fetchModes = ["auto", "fast", "render"] as const;
 const apacheOrNginxStatus = /^\s*(?:404\s+not found|410\s+gone)\s*$/i;
-const captcha =
-  /(?:<[^<>]+(?:class|id)=["'][^"'<>]*\b(?:g-recaptcha|h-captcha|cf-turnstile)\b|challenges\.cloudflare\.com\/turnstile|(?:google\.com\/recaptcha|hcaptcha\.com)\/(?:api|1\/api)\.js|\/cdn-cgi\/challenge-platform\/|verify (?:that )?you are (?:a )?human|complete the (?:security check|captcha)|captcha challenge)/i;
-const loginWall =
-  /(?:(?:sign in|log in|subscribe) to (?:continue|read|view|access)|subscription (?:is )?required|subscriber.only (?:article|content)|["']isAccessibleForFree["']\s*:\s*false)/i;
 const spa = /__NEXT_DATA__|\bid=["'](?:root|app|__next)["']|enable javascript/i;
-const loginPath = /\/(?:login|log-in|signin|sign-in|auth|accounts)(?:\/|$)/i;
-
-const captchaHeading =
-  /^(?:verify (?:that )?you are (?:a )?human|checking your browser|just a moment|security check|attention required|human verification|captcha(?: challenge)?)(?:[.!…:]*$|\s*\|\s*cloudflare\b)/i;
-const loginHeading =
-  /^(?:please )?(?:sign[ -]?in|log[ -]?in|login|authentication required|access denied|(?:subscription|sign[ -]?in|log[ -]?in) required)(?: to (?:continue|access|read|view)(?:\b.*)?|[.!…:]*$)/i;
-const challengeShell =
-  /<(?:form|script|div)\b[^<>]*(?:\b(?:id|class)=["'][^"'<>]*\b(?:cf-chl[\w-]*|challenge-form|challenge-running)\b|\/cdn-cgi\/challenge-platform\/)/i;
-const authInstructions =
-  /\b(?:(?:sign[ -]?in|log[ -]?in|authenticate) (?:to|with|using)|(?:sign|log) into (?:your|an) account|(?:enter|provide) (?:your|valid) (?:credentials|password)|(?:you must be|only) (?:signed[ -]?in|logged[ -]?in|authenticated)|(?:account|authentication|sign[ -]?in|log[ -]?in) (?:is )?required|access (?:is )?(?:denied|restricted)|single sign-on (?:portal|provider|required)|(?:cookies?|sso) (?:are|is) required)\b/i;
-const challengeInstructions =
-  /\b(?:(?:verify|confirm|prove) (?:that )?you(?: are |['’]re )(?:a human|human|not a robot)|(?:checking|reviewing) (?:your browser|the security of your connection)|(?:complete|pass) (?:the |a )?(?:(?:browser|security|human|robot) (?:check|verification|challenge)|captcha)|(?:human|browser|security) verification (?:is )?required|enable javascript and cookies to continue|performance (?:and|&) security by cloudflare)\b/i;
-const wallBoilerplate =
-  /\b(?:accept (?:all )?cookies|enable (?:javascript|cookies)|privacy policy|terms of (?:service|use)|remember (?:your|this) (?:account|browser|device)|secure (?:login|session)|your (?:account|browser|connection|identity|request)|(?:cloudflare )?ray id)\b/i;
+const loginPath = /\/(?:sign[-_]?in|log[-_]?in|authenticate)(?:\/|$)/i;
+const authGate =
+  /^(?:(?:to (?:continue|view [\w ]+),\s*)?(?:please\s+)?(?:sign[ -]?in|log[ -]?in|subscribe) to (?:continue|read|view|access)\b|you (?:must|need to) (?:be (?:signed[ -]?in|logged[ -]?in|authenticated)|sign[ -]?in|log[ -]?in|authenticate)\b|(?:authentication|a subscription) is required to (?:continue|read|view|access)\b)/i;
+const captchaGate =
+  /^(?:(?:please\s+)?(?:verify|confirm|prove) (?:that )?you(?: are |['’]re )(?:a human|human|not a robot)\b|(?:please\s+)?(?:complete|pass) (?:the |a )?(?:(?:browser|security|human|robot) (?:check|verification|challenge)|captcha)\b|(?:checking|reviewing) (?:your browser|the security of your connection)\b|(?:please\s+)?enable javascript and cookies to continue\b|(?:human|browser|security) verification (?:is )?required\b)/i;
+const wallExplanation =
+  /^(?:why (?:am i seeing this|have i been blocked)|what can i do to resolve this|(?:you|your (?:request|connection|account|browser)) (?:have been|has been|is being|will (?:be|take)|must be)|this (?:page|website|service|security (?:verification|check)) (?:uses|is using|is required|keeps)|(?:the (?:action|result)|our security service) (?:you just performed|will be used|has blocked|protects)|(?:you can email|contact) (?:the (?:site|website) owner|your (?:administrator|organization))|cookies are required for|authenticate with your organization|consult your organization's privacy policy|your account (?:preferences|uses single sign-on)|your credentials are managed by|cloudflare is reviewing the security of your connection|(?:cloudflare )?ray id\b|performance (?:and|&) security by cloudflare)/i;
 
 const markupBudget = 200 * 1024;
 const htmlWhitespace = " \t\n\r\f";
+const rawTextTags = new Set(["script", "style", "textarea"]);
+const inertTags = new Set(["template", "noscript", "code", "pre"]);
 
-function hasLoginForm(body: string): boolean {
+function activeControls(body: string, collectText = false) {
   const html = body.slice(0, markupBudget);
   const lower = html.replace(/[A-Z]/g, (char) => char.toLowerCase());
   let cursor = 0;
   let inForm = false;
+  let action = "";
+  let password = false;
+  let identity = false;
+  let searchForm = false;
+  const inert: string[] = [];
   let login = false;
+  let challenge = false;
+  const visible: string[] = [];
 
   // Each scan consumes the tag or its attributes before moving on.
-  while ((cursor = html.indexOf("<", cursor)) !== -1) {
-    const start = cursor++;
+  while (cursor < html.length) {
+    const next = html.indexOf("<", cursor);
+    if (collectText && inert.length === 0 && cursor !== next) {
+      visible.push(html.slice(cursor, next === -1 ? undefined : next));
+    }
+    if (next === -1) break;
+    cursor = next + 1;
+    const start = next;
     if (html.startsWith("<!--", start)) {
       const end = html.indexOf("-->", start + 4);
       if (end === -1) break;
@@ -103,11 +107,16 @@ function hasLoginForm(body: string): boolean {
       const quote = html[cursor];
       if (quote === '"' || quote === "'") {
         const end = html.indexOf(quote, ++cursor);
-        if (end === -1) return false;
+        if (end === -1) break;
         if (
           attribute === "type" ||
           attribute === "action" ||
-          attribute === "name"
+          attribute === "name" ||
+          attribute === "autocomplete" ||
+          attribute === "role" ||
+          attribute === "class" ||
+          attribute === "id" ||
+          attribute === "src"
         )
           attrs[attribute] = lower.slice(cursor, end);
         cursor = end + 1;
@@ -121,7 +130,12 @@ function hasLoginForm(body: string): boolean {
         if (
           attribute === "type" ||
           attribute === "action" ||
-          attribute === "name"
+          attribute === "name" ||
+          attribute === "autocomplete" ||
+          attribute === "role" ||
+          attribute === "class" ||
+          attribute === "id" ||
+          attribute === "src"
         )
           attrs[attribute] = lower.slice(valueStart, cursor);
       }
@@ -129,25 +143,62 @@ function hasLoginForm(body: string): boolean {
     if (html[cursor] !== ">") continue;
     cursor++;
     if (
-      !closing &&
-      (tag === "script" || tag === "style" || tag === "textarea")
-    ) {
-      const end = lower.indexOf(`</${tag}`, cursor);
+      collectText &&
+      inert.length === 0 &&
+      /^(?:p|div|section|h[1-6]|br|li)$/.test(tag)
+    )
+      visible.push("\n");
+    if (!closing && inert.length === 0) {
+      challenge ||=
+        /(?:^|\s)(?:g-recaptcha|h-captcha|cf-turnstile|cf-chl-[\w-]+|challenge-form)(?:\s|$)/.test(
+          `${attrs.class ?? ""} ${attrs.id ?? ""}`,
+        ) ||
+        (tag === "script" &&
+          /\/cdn-cgi\/challenge-platform\//.test(attrs.src ?? ""));
+    }
+    if (!closing && rawTextTags.has(tag)) {
+      // Raw-text elements may contain strings that look like complete tags.
+      const endTag = `</${tag}`;
+      let end = lower.indexOf(endTag, cursor);
+      while (
+        end !== -1 &&
+        !(htmlWhitespace + ">/").includes(html[end + endTag.length] ?? ">")
+      ) {
+        end = lower.indexOf(endTag, end + endTag.length);
+      }
       if (end === -1) break;
       cursor = end;
-    } else if (tag === "form") {
-      if (closing && inForm && login) return true;
+    } else if (inertTags.has(tag)) {
+      if (!closing) inert.push(tag);
+      else if (inert.at(-1) === tag) inert.pop();
+    } else if (inert.length === 0 && tag === "form") {
+      if (closing && inForm) {
+        const settingsForm =
+          /\/(?:search|settings|profile|preferences|change-password|reset-password)(?:\/|$)/i.test(
+            action,
+          );
+        login ||=
+          !settingsForm &&
+          !searchForm &&
+          (password || (identity && loginPath.test(action)));
+      }
       inForm = !closing;
-      login =
-        inForm &&
-        loginPath.test(`/${(attrs.action ?? "").split(/[?#]/, 1)[0]}`);
-    } else if (!closing && tag === "input" && inForm) {
-      login ||=
-        attrs.type === "password" ||
-        /^(?:login|signin|password)$/.test(attrs.name ?? "");
+      action = `/${(attrs.action ?? "").trim().split(/[?#]/, 1)[0]}`;
+      password = false;
+      identity = false;
+      searchForm = attrs.role === "search";
+    } else if (inert.length === 0 && !closing && tag === "input" && inForm) {
+      password ||=
+        attrs.type === "password" && attrs.autocomplete !== "new-password";
+      identity ||=
+        attrs.type !== "search" &&
+        (attrs.type === "email" ||
+          /^(?:username|email|login|signin|identifier)$/.test(
+            attrs.name ?? "",
+          ));
     }
   }
-  return false;
+  return { login, challenge, visibleText: visible.join("") };
 }
 
 function detectBlock(
@@ -155,68 +206,61 @@ function detectBlock(
   status: number,
   url: URL,
   redirected: boolean,
-  article = { text: "", title: "" },
+  article?: { text: string; title: string },
+  html = false,
 ) {
   const accessDenied = status === 401 || status === 403;
   const authRoute =
-    (accessDenied || redirected) && loginPath.test(url.pathname);
-  const paragraphs = article.text
+    (accessDenied || redirected) &&
+    (loginPath.test(url.pathname) || /^\/auth\/?$/.test(url.pathname));
+  const inspected =
+    html && !article?.text ? activeControls(body, true) : undefined;
+  const content =
+    article?.text || inspected?.visibleText || (/^\s*</.test(body) ? "" : body);
+  const paragraphs = content
     .split(/\n\s*\n/)
     .map((part) => part.trim())
     .filter(Boolean);
-  const opening = (article.text.split(/\r?\n/, 1)[0] ?? "")
-    .replace(/^#{1,6}\s+/, "")
-    .trim();
-  const headings = [article.title.trim(), opening.split(/(?<=[.!?])\s/, 1)[0]];
-  const prose = paragraphs
-    .filter((part) => !/^[>#]/.test(part))
-    .map((part) =>
-      part.split(/(?<=[.!?])\s+/).reduce((length, sentence) => {
-        if (
-          authInstructions.test(sentence) ||
-          challengeInstructions.test(sentence) ||
-          loginWall.test(sentence) ||
-          captcha.test(sentence) ||
-          wallBoilerplate.test(sentence)
-        )
-          return length;
-        return length + sentence.length;
-      }, 0),
-    )
-    .filter((length) => length >= 60);
+  const prose: number[] = [];
+  let auth = authGate.test(article?.title ?? "");
+  let challenge = captchaGate.test(article?.title ?? "");
+  for (const paragraph of paragraphs) {
+    if (/^(?:>|\x60{3}|~{3})/.test(paragraph)) continue;
+    const heading = /^#{1,6}\s+/.test(paragraph);
+    let independent = 0;
+    for (const sentence of paragraph
+      .replace(/^#{1,6}\s+/, "")
+      .split(/(?<=[.!?])\s+|\n+/)) {
+      const line = sentence.trim().replace(/^[-*]\s+/, "");
+      if (captchaGate.test(line)) challenge = true;
+      else if (authGate.test(line)) auth = true;
+      else if (!heading && !wallExplanation.test(line))
+        independent += line.length;
+    }
+    prose.push(independent);
+  }
   const proseLength = prose.reduce((total, length) => total + length, 0);
+  const substantialParagraphs = prose.filter((length) => length >= 60).length;
   const readable =
     proseLength >= 200 &&
-    (proseLength >= article.text.length / 2 ||
-      (prose.length >= 2 &&
-        prose.length * 2 >= paragraphs.length &&
-        proseLength >= article.text.length / 3));
+    (proseLength >= content.length / 2 || substantialParagraphs >= 2);
 
-  // A heading or footer control is weak evidence when the page has its own article.
-  if (!authRoute && !accessDenied && readable) return;
+  // Keep educational material, even when it quotes the same instructions as a gate.
+  if (!accessDenied && readable) return;
 
-  const markup = body.slice(0, markupBudget);
-  const challenge =
-    challengeShell.test(markup) ||
-    /\b(?:cf-chl-[\w-]+|(?:cloudflare )?ray id\s*[:：]\s*[a-f\d]+)\b/i.test(
-      article.text,
-    );
-  const short = article.text.length < 200;
+  const controls = inspected ?? (html ? activeControls(body) : undefined);
+  const challengeReference =
+    /\b(?:cf-chl-[\w-]+|cloudflare ray id\s*[:：]\s*[a-f\d]+)\b/i.test(content);
+  if (!accessDenied && !authRoute && auth && challenge) return;
   if (
     challenge ||
-    challengeInstructions.test(article.text) ||
-    headings.some((heading) => captchaHeading.test(heading)) ||
-    ((short || accessDenied) && captcha.test(markup))
-  )
+    (accessDenied && (challengeReference || controls?.challenge))
+  ) {
     throw new Failure("captcha_detected");
-  if (
-    authRoute ||
-    hasLoginForm(markup) ||
-    authInstructions.test(article.text) ||
-    headings.some((heading) => loginHeading.test(heading)) ||
-    loginWall.test(markup)
-  )
+  }
+  if (authRoute || auth || controls?.login) {
     throw new Failure("login_wall_detected");
+  }
 }
 
 function extractHtml(html: string) {
@@ -261,18 +305,32 @@ async function direct(url: URL, signal: AbortSignal): Promise<Page> {
     const contentType = response.headers.get("content-type") ?? "";
     const body = await bodyText(response);
     const target = publicUrl(finalUrl);
-    if (response.status !== 200) {
-      detectBlock(body, response.status, target, target.href !== url.href);
-      throw new Failure(`http_${response.status}`);
-    }
     const html =
       /html|xhtml/i.test(contentType) ||
       /^\s*(?:<!doctype html|<html\b)/i.test(body);
+    if (response.status !== 200) {
+      detectBlock(
+        body,
+        response.status,
+        target,
+        target.href !== url.href,
+        undefined,
+        html,
+      );
+      throw new Failure(`http_${response.status}`);
+    }
     let article: { text: string; title: string };
     try {
       article = html ? extractHtml(body) : { text: body.trim(), title: "" };
     } catch {
-      detectBlock(body, response.status, target, target.href !== url.href);
+      detectBlock(
+        body,
+        response.status,
+        target,
+        target.href !== url.href,
+        undefined,
+        html,
+      );
       throw new Failure("extraction_failed");
     }
     if (
@@ -287,6 +345,7 @@ async function direct(url: URL, signal: AbortSignal): Promise<Page> {
       target,
       target.href !== url.href,
       article,
+      html,
     );
     if (article.text.length < 200)
       throw new Failure(spa.test(body) ? "spa_shell" : "insufficient_content");

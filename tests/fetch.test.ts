@@ -558,3 +558,166 @@ it("finishes bounded form scanning on hundreds of kilobytes of HTML", async () =
     status: "auth_required",
   });
 });
+
+const mixedEngines = ["direct", ...extractors] as const;
+
+function mixedPage(
+  engine: (typeof mixedEngines)[number],
+  title: string,
+  paragraphs: string[],
+) {
+  if (engine === "direct") {
+    direct(
+      `<html><head><title>${title}</title></head><body><article><h1>${title}</h1>${paragraphs.map((part) => `<p>${part}</p>`).join("")}</article></body></html>`,
+    );
+  } else {
+    mockExtractor(engine, [`# ${title}`, ...paragraphs].join("\n\n"), title);
+  }
+}
+
+it.each(mixedEngines)(
+  "keeps a legitimate account security guide from %s",
+  async (engine) => {
+    mixedPage(engine, "Cloudflare login, SSO and password settings", [
+      "Single sign-on providers can send an account identifier to a service. This guide explains how the SSO integration works and why password resets are managed at the identity provider.",
+      "To configure Cloudflare for an organization, open the account settings and select an SSO provider. Enter your password in the identity provider's admin console, then review the available CAPTCHA options.",
+      "Enable security verification for administrators and record recovery keys in the account settings. Teams can test whether a password reset affects login by comparing the user activity log before and after the change.",
+    ]);
+    expect(
+      await runFetch(
+        { url, mode: engine === "direct" ? "fast" : "render" },
+        config,
+      ),
+    ).toMatchObject({
+      engine_used: engine,
+      status: "ok",
+      text: expect.stringContaining("SSO"),
+    });
+  },
+);
+
+it.each(
+  mixedEngines.flatMap((engine) =>
+    (
+      [
+        {
+          status: "auth_required",
+          title: "Access to this account",
+          prompt: "Sign in to continue viewing this page.",
+          explanation:
+            "Your account has been restricted to protect your organization. You can email the site owner to discuss why the request was restricted. Contact your administrator or organization to request access with the corresponding account.",
+        },
+        {
+          status: "captcha_blocked",
+          title: "Cloudflare security",
+          prompt: "Enable JavaScript and cookies to continue.",
+          explanation:
+            "This website uses a security service to protect itself from automated requests. The action you just performed triggered its security check. You can email the site owner with details and the Cloudflare Ray ID.",
+        },
+      ] as const
+    ).map((wall) => ({ engine, ...wall })),
+  ),
+)(
+  "recognizes a long explanatory $status page from $engine",
+  async ({ engine, status, title, prompt, explanation }) => {
+    mixedPage(engine, title, [
+      prompt,
+      "Why am I seeing this?",
+      explanation,
+      explanation,
+      "Cloudflare Ray ID: abc123",
+    ]);
+    expect(
+      await runFetch(
+        { url, mode: engine === "direct" ? "fast" : "render" },
+        config,
+      ),
+    ).toMatchObject({ status });
+  },
+);
+
+it("keeps falling back when direct access signals are ambiguous", async () => {
+  direct(
+    "<html><head><title>Login and security</title></head><body><p>CAPTCHA, passwords and SSO for this account.</p></body></html>",
+  );
+  mockExtractor("firecrawl", article);
+  expect(await runFetch({ url }, config)).toMatchObject({
+    status: "ok",
+    engine_used: "firecrawl",
+  });
+});
+
+const loginForm = '<form action="/signin"><input type="password"></form>';
+
+it.each([
+  [
+    "template",
+    `<template><template>${loginForm}</template>${loginForm}</template>`,
+  ],
+  ["code", `<code>${loginForm}</code>`],
+  ["pre", `<pre><code>${loginForm}</code></pre>`],
+  ["comment", `<!-- ${loginForm} -->`],
+  ["script", `<script>const sample = '${loginForm}';</script>`],
+  ["style", `<style>/* ${loginForm} */</style>`],
+  ["textarea", `<textarea>${loginForm}</textarea>`],
+  ["noscript", `<noscript>${loginForm}</noscript>`],
+])("ignores a sample login form inside %s", async (_kind, sample) => {
+  direct(`<html><body>${sample}</body></html>`, 403);
+  expect(await runFetch({ url, mode: "fast" }, keyless)).toMatchObject({
+    status: "error",
+    reason: "http_403",
+  });
+});
+
+it.each([
+  '<form action="/account/settings"><input type="email" name="username"></form>',
+  '<form action="/account"><input name="login"><input type="email"></form>',
+  '<form action="/signin"><input type="search" name="query"></form>',
+  '<form role="search" action="/signin"><input type="email"></form>',
+  '<form action="/profile"><input type="password" autocomplete="new-password"></form>',
+])("leaves an ordinary active form alone (%s)", async (form) => {
+  direct(`<html><body>${form}</body></html>`, 403);
+  expect(await runFetch({ url, mode: "fast" }, keyless)).toMatchObject({
+    status: "error",
+    reason: "http_403",
+  });
+});
+
+it("detects the active login form after an inert example", async () => {
+  direct(
+    `<html><body><template>${loginForm}</template>${loginForm}</body></html>`,
+    403,
+  );
+  expect(await runFetch({ url, mode: "fast" }, keyless)).toMatchObject({
+    status: "auth_required",
+  });
+});
+
+it("does not count a CAPTCHA widget inside an inert HTML example", async () => {
+  direct("<template><div class='cf-turnstile'></div></template>", 403);
+  expect(await runFetch({ url, mode: "fast" }, keyless)).toMatchObject({
+    status: "error",
+    reason: "http_403",
+  });
+});
+
+it("falls back after conflicting access instructions on a short direct response", async () => {
+  direct(
+    "<html><body><main><p>Sign in to continue viewing this page.</p><p>Verify you are human.</p></main></body></html>",
+  );
+  mockExtractor("firecrawl", article);
+  expect(await runFetch({ url }, config)).toMatchObject({
+    status: "ok",
+    engine_used: "firecrawl",
+  });
+});
+
+it("recognizes a visible authentication directive in a direct HTML 403", async () => {
+  direct(
+    "<html><main><h1>Sign in to continue viewing this page</h1></main></html>",
+    403,
+  );
+  expect(await runFetch({ url, mode: "fast" }, keyless)).toMatchObject({
+    status: "auth_required",
+  });
+});

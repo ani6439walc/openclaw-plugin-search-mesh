@@ -181,7 +181,7 @@ it.each([
                     name: subdomain,
                     parameters:
                       mode === "images"
-                        ? [{ name: "type", required: true }]
+                        ? [{ name: "query", type: "string", required: true }]
                         : [],
                   },
                 ],
@@ -190,7 +190,7 @@ it.each([
           }
           expect(args).toMatchObject({ domain, sub_domain: subdomain });
           if (mode === "images")
-            expect(args.sub_domain_params).toEqual({ type: "discover" });
+            expect(args.sub_domain_params).toEqual({ query: args.query });
           return { structuredContent: { results: [sample] } };
         });
       }),
@@ -435,3 +435,98 @@ it("rejects constraints advertised by structured discovery even when the type ma
     ],
   });
 });
+
+it("skips routing descriptions that disclose mandatory or ambiguous input conditions", async () => {
+  const markdown = [
+    "| sub_domain | description | params |",
+    "| --- | --- | --- |",
+    "| code.ticker | Requires a ticker symbol | query: string |",
+    "| code.url | Expects a canonical URL from an earlier search | none |",
+    "| code.id | An ID and a region are required | none |",
+    "| code.date | Limited to queries containing a publication date | query: string |",
+    "| code.unknown | You must supply eligible inputs as described by the provider | — |",
+    "| code.docs | Search official docs | query: string |",
+    "| code.qa | Searches community questions with no additional requirements | none |",
+  ].join("\n");
+  const routes = vi.fn();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (!url.includes("anysearch")) return jsonResponse({}, 429);
+      return mockMcp(init, (name, args) => {
+        if (name === "get_sub_domains")
+          return { content: [{ type: "text", text: markdown }] };
+        routes(name, args);
+        return { structuredContent: { results: [sample] } };
+      });
+    }),
+  );
+  expect(
+    (await createSearch()({ query: "docs", mode: "tech" }, config)).results,
+  ).toEqual([sample]);
+  expect(routes).toHaveBeenCalledExactlyOnceWith("batch_search", {
+    queries: [
+      {
+        query: "docs",
+        max_results: 5,
+        domain: "code",
+        sub_domain: "code.docs",
+        sub_domain_params: { query: "docs" },
+      },
+      { query: "docs", max_results: 5, domain: "code", sub_domain: "code.qa" },
+    ],
+  });
+});
+
+it.each([true, false])(
+  "skips image params without a contract and uses the next available route (candidate %s)",
+  async (hasCandidate) => {
+    const routes = vi.fn();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (String(url).includes("firecrawl")) return jsonResponse({}, 429);
+        if (String(url).includes("searx"))
+          return jsonResponse({ results: [sample] });
+        return mockMcp(init, (name, args) => {
+          if (name === "get_sub_domains")
+            return {
+              structuredContent: {
+                sub_domains: [
+                  {
+                    name: "resource.image",
+                    parameters: [{ name: "type", required: true }],
+                  },
+                  ...(hasCandidate
+                    ? [{ name: "resource.photos", parameters: [] }]
+                    : []),
+                ],
+              },
+            };
+          routes(name, args);
+          return { structuredContent: { results: [sample] } };
+        });
+      }),
+    );
+    expect(
+      await createSearch()({ query: "mountains", mode: "images" }, config),
+    ).toMatchObject({
+      engine_used: hasCandidate ? "anysearch" : "searxng",
+    });
+    expect(routes.mock.calls).toEqual(
+      hasCandidate
+        ? [
+            [
+              "search",
+              {
+                query: "mountains",
+                max_results: 5,
+                domain: "resource",
+                sub_domain: "resource.photos",
+              },
+            ],
+          ]
+        : [],
+    );
+  },
+);
