@@ -1,0 +1,299 @@
+import { Readability } from "@mozilla/readability";
+import { parseHTML } from "linkedom";
+import {
+  fetchWithSsrFGuard,
+  resolvePinnedHostname,
+} from "openclaw/plugin-sdk/ssrf-runtime";
+import { anySearchExtract, openAnySearch } from "./anysearch.js";
+import {
+  abortable,
+  bearer,
+  bodyText,
+  choice,
+  deadline,
+  Failure,
+  json,
+  positiveInt,
+  post,
+  publicUrl,
+  reason,
+  record,
+  text,
+  type Settings,
+  type Trace,
+} from "./shared.js";
+
+export const fetchModes = ["auto", "fast", "render"] as const;
+const apacheOrNginxStatus = /^\s*(?:404\s+not found|410\s+gone)\s*$/i;
+const captcha =
+  /(?:<[^>]+(?:class|id)=["'][^"']*\b(?:g-recaptcha|h-captcha|cf-turnstile)\b|challenges\.cloudflare\.com\/turnstile|(?:google\.com\/recaptcha|hcaptcha\.com)\/(?:api|1\/api)\.js|\/cdn-cgi\/challenge-platform\/|verify (?:that )?you are (?:a )?human|complete the (?:security check|captcha)|captcha challenge)/i;
+const loginWall =
+  /(?:<input\b[^>]*\btype=["']?password\b|(?:sign in|log in|subscribe) to (?:continue|read|view|access)|subscription (?:is )?required|subscriber.only (?:article|content)|["']isAccessibleForFree["']\s*:\s*false)/i;
+const spa = /__NEXT_DATA__|\bid=["'](?:root|app|__next)["']|enable javascript/i;
+const loginPath = /\/(?:login|log-in|signin|sign-in|auth|accounts)(?:\/|$)/i;
+
+function detectBlock(
+  body: string,
+  status: number,
+  url: URL,
+  redirected: boolean,
+) {
+  if (captcha.test(body)) throw new Failure("captcha_detected");
+  const wall = loginWall.test(body);
+  if (
+    wall ||
+    ((status === 401 || status === 403 || redirected) &&
+      loginPath.test(url.pathname))
+  ) {
+    throw new Failure("login_wall_detected");
+  }
+}
+
+function extractHtml(html: string) {
+  const doc = parseHTML(html).document;
+  const article = new Readability(doc as unknown as Document, {
+    charThreshold: 200,
+    maxElemsToParse: 20_000,
+  }).parse();
+  if (!article?.content) return { text: "", title: "" };
+  const parsed = parseHTML(article.content).document;
+  for (const heading of parsed.querySelectorAll("h1,h2,h3,h4,h5,h6")) {
+    heading.prepend(`${"#".repeat(Number(heading.localName.slice(1)))} `);
+  }
+  for (const item of parsed.querySelectorAll("li")) item.prepend("- ");
+  for (const element of parsed.querySelectorAll(
+    "p,div,section,h1,h2,h3,h4,h5,h6,pre,blockquote,li,br",
+  )) {
+    element.append("\n\n");
+  }
+  return {
+    text: (parsed.textContent ?? parsed.documentElement?.textContent ?? "")
+      .replace(/\n[ \t]*\n(?:\s*\n)*/g, "\n\n")
+      .trim(),
+    title: article.title ?? "",
+  };
+}
+
+type Page = { text: string; title: string; url: string; status: number };
+
+async function direct(url: URL, signal: AbortSignal): Promise<Page> {
+  const guarded = await fetchWithSsrFGuard({
+    url: url.href,
+    signal,
+    capture: false,
+    maxRedirects: 5,
+    init: { headers: { accept: "text/markdown, text/html, text/plain;q=0.9" } },
+  });
+  const { response, finalUrl } = guarded;
+  try {
+    if (response.status === 404 || response.status === 410)
+      throw new Failure(`http_${response.status}`);
+    const contentType = response.headers.get("content-type") ?? "";
+    const body = await bodyText(response);
+    const target = publicUrl(finalUrl);
+    detectBlock(body, response.status, target, target.href !== url.href);
+    if (response.status !== 200) throw new Failure(`http_${response.status}`);
+    const html =
+      /html|xhtml/i.test(contentType) ||
+      /^\s*(?:<!doctype html|<html\b)/i.test(body);
+    const article = html ? extractHtml(body) : { text: body.trim(), title: "" };
+    if (
+      !html &&
+      contentType &&
+      !/^(?:text\/|application\/(?:json|[\w.+-]+\+json))/i.test(contentType)
+    )
+      throw new Failure("unsupported_content_type");
+    if (article.text.length < 200)
+      throw new Failure(spa.test(body) ? "spa_shell" : "insufficient_content");
+    return { ...article, url: target.href, status: response.status };
+  } finally {
+    if (!response.bodyUsed) void response.body?.cancel().catch(() => {});
+    await guarded.release();
+  }
+}
+
+function upstreamStatus(value: unknown, fallback = 200): number {
+  return typeof value === "number" && Number.isInteger(value)
+    ? value
+    : fallback;
+}
+
+async function remoteTarget(
+  input: unknown,
+  original: URL,
+  signal: AbortSignal,
+): Promise<URL> {
+  const target = publicUrl(text(input) || original.href);
+  if (target.hostname !== original.hostname) {
+    await abortable(signal, () => resolvePinnedHostname(target.hostname));
+  }
+  return target;
+}
+
+async function firecrawl(
+  url: URL,
+  settings: Settings,
+  signal: AbortSignal,
+): Promise<Page> {
+  const key = await settings.key("firecrawlApiKey");
+  signal.throwIfAborted();
+  const response = await json(
+    await post(
+      "https://api.firecrawl.dev/v2/scrape",
+      {
+        url: url.href,
+        formats: ["markdown"],
+        onlyMainContent: true,
+        maxAge: 172_800_000,
+        timeout: 20_000,
+      },
+      signal,
+      bearer(key),
+    ).catch((error: unknown) => {
+      if (
+        error instanceof Failure &&
+        (error.message === "http_404" || error.message === "http_410")
+      ) {
+        throw new Failure(`backend_${error.message}`);
+      }
+      throw error;
+    }),
+    key,
+  );
+  const data = record(response.data);
+  const metadata = record(data.metadata);
+  const pageStatus = upstreamStatus(metadata.statusCode);
+  if (pageStatus === 404 || pageStatus === 410)
+    throw new Failure(`http_${pageStatus}`);
+  const target = await remoteTarget(
+    metadata.url ?? metadata.sourceURL,
+    url,
+    signal,
+  );
+  const content = text(data.markdown);
+  detectBlock(content, pageStatus, target, target.href !== url.href);
+  if (pageStatus >= 400) throw new Failure(`http_${pageStatus}`);
+  if (response.success === false) throw new Failure("backend_error");
+  return {
+    text: content,
+    title: text(metadata.title),
+    url: target.href,
+    status: pageStatus,
+  };
+}
+
+async function anysearch(
+  url: URL,
+  settings: Settings,
+  signal: AbortSignal,
+): Promise<Page> {
+  const key = await settings.key("anySearchApiKey");
+  const call = await openAnySearch(key, signal);
+  const page = await anySearchExtract(call, url.href);
+  const target = await remoteTarget(page.url, url, signal);
+  detectBlock(page.text, 200, target, target.href !== url.href);
+  if (apacheOrNginxStatus.test(page.text))
+    throw new Failure(page.text.includes("404") ? "http_404" : "http_410");
+  return { text: page.text, title: page.title, url: target.href, status: 200 };
+}
+
+const terminal = new Set([
+  "ssrf_blocked",
+  "dns_not_found",
+  "http_404",
+  "http_410",
+  "login_wall_detected",
+  "captcha_detected",
+]);
+
+export async function runFetch(
+  args: Record<string, unknown>,
+  settings: Settings,
+  parent?: AbortSignal,
+) {
+  parent?.throwIfAborted();
+  const mode = choice(args.mode, fetchModes, "auto");
+  const maxChars = positiveInt(args.maxChars, 20_000, Number.MAX_SAFE_INTEGER);
+  const chain = deadline(35_000, parent);
+  const fallback_trace: Trace = [];
+  const input = text(args.url);
+  const failure = (why: string) => {
+    const common = { reason: why, url: input, fallback_trace };
+    if (why === "login_wall_detected")
+      return {
+        ...common,
+        status: "auth_required",
+        next_action:
+          "Retry with the browser tool (profile=openclaw) using the user's logged-in session.",
+      };
+    if (why === "captcha_detected")
+      return {
+        ...common,
+        status: "captcha_blocked",
+        next_action:
+          "Stop and report the CAPTCHA block to the user; do not attempt to bypass.",
+      };
+    return { ...common, status: "error" };
+  };
+  let url: URL;
+  try {
+    url = publicUrl(input);
+  } catch (error) {
+    return failure(reason(error));
+  }
+  url.hash = "";
+  let validated = false;
+  const remote = (get: typeof firecrawl) => async (signal: AbortSignal) => {
+    if (!validated) {
+      await resolvePinnedHostname(url.hostname);
+      validated = true;
+    }
+    signal.throwIfAborted();
+    return get(url, settings, signal);
+  };
+  const tiers = {
+    direct: {
+      timeout: 10_000,
+      execute: (signal: AbortSignal) => direct(url, signal),
+    },
+    firecrawl: { timeout: 20_000, execute: remote(firecrawl) },
+    anysearch: { timeout: 15_000, execute: remote(anysearch) },
+  };
+  const order =
+    mode === "fast"
+      ? (["direct"] as const)
+      : mode === "render"
+        ? (["firecrawl", "anysearch"] as const)
+        : (["direct", "firecrawl", "anysearch"] as const);
+  for (const engine of order) {
+    if (chain.aborted) break;
+    const tier = tiers[engine];
+    const signal = deadline(tier.timeout, chain);
+    try {
+      const page = await abortable(signal, () => tier.execute(signal));
+      if (!page.text) throw new Failure("empty_content");
+      fallback_trace.push({ engine, status: "ok" });
+      return {
+        status: "ok",
+        engine_used: engine,
+        url: url.href,
+        finalUrl: page.url,
+        http_status: page.status,
+        title: page.title.slice(0, 512),
+        text: page.text.slice(0, maxChars),
+        truncated: page.text.length > maxChars,
+        fallback_trace,
+      };
+    } catch (error) {
+      parent?.throwIfAborted();
+      const why = reason(error, signal);
+      fallback_trace.push({ engine, status: why });
+      if (terminal.has(why)) return failure(why);
+    }
+  }
+  return failure(
+    chain.aborted
+      ? "timeout"
+      : (fallback_trace.at(-1)?.status ?? "unavailable"),
+  );
+}

@@ -1,0 +1,114 @@
+{
+  "id": "web-router",
+  "name": "Web Router",
+  "description": "Fallback routing for web search and page extraction.",
+  "categories": ["web"],
+  "activation": {
+    "onStartup": false
+  },
+  "contracts": {
+    "webSearchProviders": ["web-router"],
+    "webFetchProviders": ["web-router"],
+    "tools": ["web_router_search", "web_router_fetch"]
+  },
+  "uiHints": {
+    "geminiApiKey": {
+      "sensitive": true
+    },
+    "anySearchApiKey": {
+      "sensitive": true
+    },
+    "firecrawlApiKey": {
+      "sensitive": true
+    }
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "geminiApiKey": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source", "provider", "id"],
+            "properties": {
+              "source": {
+                "enum": ["env", "file", "exec", "store"]
+              },
+              "provider": {
+                "type": "string",
+                "minLength": 1
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        ]
+      },
+      "anySearchApiKey": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source", "provider", "id"],
+            "properties": {
+              "source": {
+                "enum": ["env", "file", "exec", "store"]
+              },
+              "provider": {
+                "type": "string",
+                "minLength": 1
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        ]
+      },
+      "firecrawlApiKey": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source", "provider", "id"],
+            "properties": {
+              "source": {
+                "enum": ["env", "file", "exec", "store"]
+              },
+              "provider": {
+                "type": "string",
+                "minLength": 1
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        ]
+      },
+      "geminiModel": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.-]+$"
+      },
+      "searxngUrl": {
+        "type": "string",
+        "format": "uri"
+      }
+    }
+  }
+}

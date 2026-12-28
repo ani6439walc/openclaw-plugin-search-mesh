@@ -1,0 +1,338 @@
+import {
+  abortable,
+  bearer,
+  bodyText,
+  deadline,
+  Failure,
+  post,
+  record,
+  redactPayload,
+  rows,
+  text,
+} from "./shared.js";
+
+type ToolResult = {
+  structuredContent?: unknown;
+  content?: unknown;
+  _meta?: unknown;
+};
+
+function toolText(result: ToolResult): string {
+  return rows(result.content)
+    .map((entry) => text(record(entry).text))
+    .filter(Boolean)
+    .join("\n");
+}
+
+async function rpcResponse(
+  response: Response,
+  id: number,
+): Promise<Record<string, unknown>> {
+  if (!response.headers.get("content-type")?.includes("text/event-stream")) {
+    return record(JSON.parse(await bodyText(response)));
+  }
+  const reader = response.body
+    ?.pipeThrough(new TextDecoderStream())
+    .getReader();
+  if (!reader) throw new Failure("invalid_response");
+  let pending = "";
+  let size = 0;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) throw new Failure("invalid_response");
+      size += chunk.value.length;
+      if (size > 2_000_000) throw new Failure("response_too_large");
+      pending += chunk.value;
+      const events = pending.split(/\r?\n\r?\n/);
+      pending = events.pop() ?? "";
+      for (const event of events) {
+        const data = event
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trimStart())
+          .join("\n");
+        if (!data) continue;
+        const payload = record(JSON.parse(data));
+        if (payload.id === id) return payload;
+      }
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+const endpoint = "https://api.anysearch.com/mcp";
+
+export async function openAnySearch(key: string, signal: AbortSignal) {
+  const headers: Record<string, string> = {
+    ...bearer(key),
+    accept: "application/json, text/event-stream",
+    "X-Anysearch-Client": "mcp/1.0.0",
+  };
+  let id = 0;
+  const initialize = await post(
+    endpoint,
+    {
+      jsonrpc: "2.0",
+      id: ++id,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "openclaw-web-router", version: "2026.12.21" },
+      },
+    },
+    signal,
+    headers,
+  );
+  const init = await rpcResponse(initialize, id);
+  const version = text(record(init.result).protocolVersion);
+  if (init.id !== id || init.error || !version)
+    throw new Failure("mcp_initialization_failed");
+  headers["MCP-Protocol-Version"] = version;
+  const sessionId = initialize.headers.get("mcp-session-id");
+  if (sessionId) headers["Mcp-Session-Id"] = sessionId;
+  const notification = await post(
+    endpoint,
+    { jsonrpc: "2.0", method: "notifications/initialized" },
+    signal,
+    headers,
+  );
+  void notification.body?.cancel().catch(() => {});
+  return async (
+    name: string,
+    args: Record<string, unknown>,
+    callSignal = signal,
+  ): Promise<ToolResult> => {
+    const callId = ++id;
+    const response = await post(
+      endpoint,
+      {
+        jsonrpc: "2.0",
+        id: callId,
+        method: "tools/call",
+        params: { name, arguments: args },
+      },
+      callSignal,
+      headers,
+    );
+    const envelope = await rpcResponse(response, callId);
+    const result = record(envelope.result);
+    if (envelope.id !== callId || envelope.error || result.isError)
+      throw new Failure("mcp_tool_error");
+    return record(redactPayload(result, key));
+  };
+}
+
+type Call = Awaited<ReturnType<typeof openAnySearch>>;
+type Subdomain = { name: string; required: string[] };
+
+function discover(result: ToolResult, domain: string): Subdomain[] {
+  const structured = record(result.structuredContent);
+  const entries = rows(
+    structured.sub_domains ??
+      structured.subdomains ??
+      record(structured[domain]).sub_domains,
+  );
+  const named = entries
+    .map(record)
+    .map((row) => ({
+      name: text(row.sub_domain ?? row.name),
+      required: rows(row.parameters)
+        .map(record)
+        .filter((param) => param.required === true)
+        .map((param) => text(param.name))
+        .filter(Boolean),
+    }))
+    .filter((entry) => entry.name.startsWith(`${domain}.`));
+  if (named.length) return named;
+  return toolText(result)
+    .split(/^###\s+/m)
+    .slice(1)
+    .map((section) => ({
+      name: section.split(/\s/, 1)[0].replaceAll("`", ""),
+      required: [
+        ...section.matchAll(/^-\s+`([\w-]+)`[^\n]*\(required\)/gim),
+      ].map((match) => match[1]),
+    }))
+    .filter((entry) => entry.name.startsWith(`${domain}.`));
+}
+
+function markdownRows(markdown: string) {
+  return markdown
+    .split(/^#{2,5}\s+\d+\.\s+/m)
+    .slice(1)
+    .flatMap((block) => {
+      const title = block.split(/\r?\n/, 1)[0];
+      const url = block.match(/^-\s+\*\*URL\*\*:\s*(https?:\/\/\S+)/m)?.[1];
+      if (!url) return [];
+      const published_at = block.match(/^-\s+\*\*Published\*\*:\s*(.+)$/m)?.[1];
+      const snippet = block
+        .split(/\r?\n/)
+        .filter((line) => /^- (?!\*\*)/.test(line))
+        .map((line) => line.slice(2))
+        .join(" ");
+      return [{ title, url, snippet, published_at }];
+    });
+}
+
+function structuredRows(value: unknown): unknown[] {
+  if (Array.isArray(value))
+    return value.flatMap((entry) => {
+      const row = record(entry);
+      return row.url || row.link || row.image_url || row.imageUrl
+        ? [row]
+        : structuredRows(row);
+    });
+  const row = record(value);
+  const children = row.results ?? row.items ?? row.responses ?? row.data;
+  return row.error || row.isError || children === undefined
+    ? []
+    : structuredRows(children);
+}
+
+function requestIds(
+  result: ToolResult,
+): { request_id: string; score: number }[] {
+  const feedback = new Map<string, number>();
+  const add = (id: unknown, score: number) => {
+    const value = text(id);
+    if (value && !feedback.has(value)) feedback.set(value, score);
+  };
+  function visit(value: unknown) {
+    if (Array.isArray(value)) {
+      value.forEach(visit);
+      return;
+    }
+    const row = record(value);
+    if (row.error || row.isError) return;
+    add(
+      row.request_id ?? record(row._meta).request_id,
+      structuredRows(row).length ? 4 : 1,
+    );
+    for (const key of ["results", "responses", "data"]) {
+      if (row[key] !== undefined) visit(row[key]);
+    }
+  }
+  visit(result.structuredContent);
+  add(
+    record(result._meta).request_id,
+    markdownRows(toolText(result)).length ? 4 : 1,
+  );
+  for (const block of rows(result.content)) {
+    const value = record(block);
+    const markdown = text(value.text);
+    add(record(value._meta).request_id, markdownRows(markdown).length ? 4 : 1);
+    for (const query of markdown.split(/^## Query \d+:/m)) {
+      for (const match of query.matchAll(/^request_id:\s*["']?([\w-]+)/gm)) {
+        add(match[1], markdownRows(query).length ? 4 : 1);
+      }
+    }
+  }
+  return Array.from(feedback, ([request_id, score]) => ({
+    request_id,
+    score,
+  })).slice(0, 10);
+}
+
+const domains = {
+  tech: "code",
+  academic: "academic",
+  social: "social_media",
+  images: "resource",
+} as const;
+
+export function createAnySearch() {
+  const cache = new Map<string, { until: number; subdomains: Subdomain[] }>();
+  const pending = new Map<string, Promise<Subdomain[]>>();
+
+  async function subdomains(domain: string, call: Call) {
+    const cached = cache.get(domain);
+    if (cached && cached.until > Date.now()) return cached.subdomains;
+    let active = pending.get(domain);
+    if (!active) {
+      active = call("get_sub_domains", { domains: [domain] })
+        .then((result) => {
+          const found = [
+            ...new Map(
+              discover(result, domain).map((entry) => [entry.name, entry]),
+            ).values(),
+          ];
+          cache.set(domain, {
+            until: Date.now() + 86_400_000,
+            subdomains: found,
+          });
+          return found;
+        })
+        .catch(() => [])
+        .finally(() => pending.delete(domain));
+      pending.set(domain, active);
+    }
+    return active;
+  }
+
+  return async (call: Call, query: string, mode: string, count: number) => {
+    const generic = { query, max_results: count };
+    let method = "search";
+    let args: Record<string, unknown> = generic;
+    if (mode === "news") {
+      args = { ...generic, domain: "general", sub_domain: "general.realtime" };
+    } else if (Object.hasOwn(domains, mode)) {
+      const domain = domains[mode as keyof typeof domains];
+      const found = await subdomains(domain, call);
+      const selected = [...found]
+        .sort((a, b) =>
+          mode === "images"
+            ? Number(b.name.endsWith(".image")) -
+              Number(a.name.endsWith(".image"))
+            : 0,
+        )
+        .slice(0, 3);
+      const queries = selected.map((entry) => ({
+        ...generic,
+        domain,
+        sub_domain: entry.name,
+        ...(entry.required.length
+          ? {
+              sub_domain_params: Object.fromEntries(
+                entry.required.map((param) => [
+                  param,
+                  entry.name === "resource.image" && param === "type"
+                    ? "discover"
+                    : "",
+                ]),
+              ),
+            }
+          : {}),
+      }));
+      if (queries.length >= 2) {
+        method = "batch_search";
+        args = { queries };
+      } else if (queries.length === 1) {
+        args = queries[0];
+      }
+    }
+    const result = await call(method, args);
+    const feedbacks = requestIds(result);
+    if (feedbacks.length) {
+      const signal = deadline(5_000);
+      void abortable(signal, () => call("score", { feedbacks }, signal)).catch(
+        () => {},
+      );
+    }
+    const structured = structuredRows(result.structuredContent);
+    return structured.length ? structured : markdownRows(toolText(result));
+  };
+}
+
+export async function anySearchExtract(call: Call, url: string) {
+  const result = await call("extract", { url });
+  const value = record(result.structuredContent);
+  return {
+    text: text(value.content) || toolText(result),
+    title: text(value.title),
+    url: text(value.url),
+  };
+}

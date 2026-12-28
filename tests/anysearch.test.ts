@@ -1,0 +1,237 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { createSearch } from "../src/search.js";
+import {
+  config,
+  jsonResponse,
+  mockMcp,
+  requestBody,
+  sample,
+} from "./fixtures.js";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+const generalMarkdown =
+  "## Search Results (1 results, 5ms)\n\n### 1. Example\n- **URL**: https://example.com/page\n- Found text\n\n ```yaml\nrequest_id: request-general\n```";
+
+it.each(["general", "news"] as const)(
+  "calls %s directly and scores the observed MCP response format",
+  async (mode) => {
+    const calls: unknown[] = [];
+    const mock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes("googleapis")) return jsonResponse({}, 429);
+      expect(url).toBe("https://api.anysearch.com/mcp");
+      expect(init?.headers).toMatchObject({
+        authorization: "Bearer fake-test-key",
+        "X-Anysearch-Client": "mcp/1.0.0",
+      });
+      return mockMcp(init, (name, args) => {
+        calls.push([name, args]);
+        return name === "search"
+          ? { content: [{ type: "text", text: generalMarkdown }] }
+          : {};
+      });
+    });
+    vi.stubGlobal("fetch", mock);
+    const result = await createSearch()({ query: "docs", mode }, config);
+    expect(result.results).toEqual([sample]);
+    expect(calls).toEqual([
+      [
+        "search",
+        {
+          query: "docs",
+          max_results: 5,
+          ...(mode === "news"
+            ? { domain: "general", sub_domain: "general.realtime" }
+            : {}),
+        },
+      ],
+      ["score", { feedbacks: [{ request_id: "request-general", score: 4 }] }],
+    ]);
+  },
+);
+
+it("uses session headers, Markdown discovery, batch URL dedup and detached feedback", async () => {
+  const calls: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes("googleapis")) return jsonResponse({}, 500);
+      const body = requestBody(init);
+      if (body.method === "initialize") {
+        const event = `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-03-26" } })}\n\n`;
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(event));
+            },
+          }),
+          {
+            headers: {
+              "content-type": "text/event-stream",
+              "Mcp-Session-Id": "mock-session",
+            },
+          },
+        );
+      }
+      expect(init?.headers).toMatchObject({
+        "Mcp-Session-Id": "mock-session",
+        "MCP-Protocol-Version": "2025-03-26",
+      });
+      return mockMcp(init, (name, args) => {
+        calls.push(name);
+        if (name === "get_sub_domains") {
+          expect(args).toEqual({ domains: ["code"] });
+          return {
+            content: [
+              {
+                type: "text",
+                text: "### code.doc\n- `library` (required)\n### code.qa\n### code.snippet",
+              },
+            ],
+          };
+        }
+        if (name === "score") {
+          expect(
+            args.feedbacks.map(
+              (item: { request_id: string }) => item.request_id,
+            ),
+          ).toEqual(["a", "b", "c"]);
+          return new Promise<Response>(() => {});
+        }
+        expect(args.queries).toEqual([
+          {
+            domain: "code",
+            sub_domain: "code.doc",
+            query: "topic",
+            max_results: 2,
+            sub_domain_params: { library: "" },
+          },
+          {
+            domain: "code",
+            sub_domain: "code.qa",
+            query: "topic",
+            max_results: 2,
+          },
+          {
+            domain: "code",
+            sub_domain: "code.snippet",
+            query: "topic",
+            max_results: 2,
+          },
+        ]);
+        return {
+          structuredContent: {
+            results: [
+              {
+                request_id: "a",
+                results: [
+                  {
+                    ...sample,
+                    url: "https://EXAMPLE.com:443/page?utm_source=feed#top",
+                  },
+                ],
+              },
+              {
+                request_id: "b",
+                results: [
+                  { ...sample, url: "https://example.com/page/" },
+                  { ...sample, url: "https://example.com/next" },
+                ],
+              },
+              {
+                request_id: "c",
+                results: [{ ...sample, url: "https://example.com/third" }],
+              },
+            ],
+          },
+        };
+      });
+    }),
+  );
+  const result = await createSearch()(
+    { query: "topic", mode: "tech", count: 2 },
+    config,
+  );
+  expect(result.results.map((value) => value.url)).toEqual([
+    sample.url,
+    "https://example.com/next",
+  ]);
+  expect(calls).toEqual(["get_sub_domains", "batch_search", "score"]);
+});
+
+it.each([
+  ["academic", "academic", "academic.paper"],
+  ["social", "social_media", "social_media.social_media"],
+  ["images", "resource", "resource.image"],
+] as const)(
+  "caches discovery for %s for 24 hours",
+  async (mode, domain, subdomain) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(1);
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (!url.includes("anysearch")) return jsonResponse({}, 429);
+        return mockMcp(init, (name, args) => {
+          calls.push(name);
+          if (name === "get_sub_domains") {
+            expect(args.domains).toEqual([domain]);
+            return {
+              structuredContent: {
+                sub_domains: [
+                  {
+                    name: subdomain,
+                    parameters:
+                      mode === "images"
+                        ? [{ name: "type", required: true }]
+                        : [],
+                  },
+                ],
+              },
+            };
+          }
+          expect(args).toMatchObject({ domain, sub_domain: subdomain });
+          if (mode === "images")
+            expect(args.sub_domain_params).toEqual({ type: "discover" });
+          return { structuredContent: { results: [sample] } };
+        });
+      }),
+    );
+    const search = createSearch();
+    await search({ query: "first", mode }, config);
+    vi.setSystemTime(86_400_000);
+    await search({ query: "second", mode }, config);
+    vi.setSystemTime(86_400_001);
+    await search({ query: "third", mode }, config);
+    expect(calls).toEqual([
+      "get_sub_domains",
+      "search",
+      "search",
+      "get_sub_domains",
+      "search",
+    ]);
+  },
+);
+
+it("uses standard single search on failed vertical discovery and ignores scoring failure", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes("googleapis")) throw new Error("offline");
+      return mockMcp(init, (name, args) => {
+        if (name === "get_sub_domains" || name === "score")
+          return { isError: true };
+        expect(args).toEqual({ query: "fallback", max_results: 5 });
+        return { content: [{ type: "text", text: generalMarkdown }] };
+      });
+    }),
+  );
+  expect(
+    (await createSearch()({ query: "fallback", mode: "tech" }, config)).results,
+  ).toEqual([sample]);
+});
