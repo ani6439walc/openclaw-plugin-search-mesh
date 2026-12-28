@@ -254,10 +254,18 @@ function parameterValue(parameter: Parameter, query: string, count: number) {
 }
 
 function hasAdditionalRequirements(description: string): boolean {
-  const content = unquoteMarkdown(description).replace(
-    /\b(?:no (?:additional |special )?(?:requirements|(?:inputs?|parameters?|arguments?) (?:are )?required)|(?:does not|doesn't) require [^.;]+|(?:input|query) (?:is|accepts) (?:an? )?(?:free[- ]text|natural[- ]language)(?: string| query)?)/gi,
-    "",
+  const nouns =
+    "(?:login credentials?|account|login|authentication|auth|api key|credentials?|registration|stock ticker|ticker|symbol|url|id|date|region)";
+  const negative = new RegExp(
+    `\\b(?:no ${nouns} (?:is |are )?required|no (?:additional |special )?requirements|(?:does not|doesn't) require (?:an? |any )?${nouns})\\b`,
+    "gi",
   );
+  const content = unquoteMarkdown(description)
+    .replace(negative, "")
+    .replace(
+      /\b(?:input|query) (?:is|accepts) (?:an? )?(?:free[- ]text|natural[- ]language)(?: string| query)?\b/gi,
+      "",
+    );
   return /\b(?:requires?|required|mandatory|prerequisites?|must|needs?|necessary|only|limited to|restricted to|valid (?:ticker|symbol|url|id|date|region)|expects? (?:an? |the )?(?!free[- ]text|natural[- ]language)|(?:takes?|accepts?|uses?|supply|provide|enter|pass) (?:an? |the )?(?:ticker|stock symbol|symbol|url|id|identifier|date|region|structured (?:input|query))\b|(?:input|query) (?:format|pattern|syntax))\b/i.test(
     content,
   );

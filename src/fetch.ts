@@ -39,18 +39,53 @@ const htmlWhitespace = " \t\n\r\f";
 const rawTextTags = new Set(["script", "style", "textarea"]);
 const inertTags = new Set(["template", "noscript", "code", "pre"]);
 
+const inspectedAttributes = new Set([
+  "type",
+  "action",
+  "name",
+  "autocomplete",
+  "role",
+  "class",
+  "id",
+  "src",
+  "form",
+  "formaction",
+]);
+const associationTags = new Set(["input", "button", "select", "textarea"]);
+type Credentials = {
+  password: boolean;
+  identity: boolean;
+  loginSubmit: boolean;
+};
+type Form = Credentials & { action: string; search: boolean; closed: boolean };
+
+function newCredentials(): Credentials {
+  return { password: false, identity: false, loginSubmit: false };
+}
+
+function exactIdentifier(value: string): string {
+  if (!value.includes("&")) return value;
+  const doc = parseHTML(
+    `<span data-id="${value.replaceAll('"', "&quot;")}"></span>`,
+  ).document;
+  return doc.querySelector("span")?.getAttribute("data-id") ?? value;
+}
+
+function actionPath(value: string | undefined): string {
+  return `/${(value ?? "").trim().split(/[?#]/, 1)[0]}`;
+}
+
 function activeControls(body: string, collectText = false) {
   const html = body.slice(0, markupBudget);
   const lower = html.replace(/[A-Z]/g, (char) => char.toLowerCase());
   let cursor = 0;
-  let inForm = false;
-  let action = "";
-  let password = false;
-  let identity = false;
-  let searchForm = false;
+  let activeForm: Form | undefined;
+  const forms: Form[] = [];
+  const ownersById = new Map<string, Form | null>();
+  const external = new Map<string, Credentials>();
   const inert: string[] = [];
-  let login = false;
-  let challenge = false;
+  let widget = false;
+  let challengeShell = false;
   const visible: string[] = [];
 
   // Each scan consumes the tag or its attributes before moving on.
@@ -100,45 +135,34 @@ function activeControls(body: string, collectText = false) {
       const attribute = lower.slice(attributeStart, cursor);
       while (cursor < html.length && htmlWhitespace.includes(html[cursor]))
         cursor++;
-      if (html[cursor] !== "=") continue;
+      const keep =
+        inspectedAttributes.has(attribute) && !Object.hasOwn(attrs, attribute);
+      if (html[cursor] !== "=") {
+        if (keep) attrs[attribute] = "";
+        continue;
+      }
       cursor++;
       while (cursor < html.length && htmlWhitespace.includes(html[cursor]))
         cursor++;
       const quote = html[cursor];
+      let end: number;
       if (quote === '"' || quote === "'") {
-        const end = html.indexOf(quote, ++cursor);
+        end = html.indexOf(quote, ++cursor);
         if (end === -1) break;
-        if (
-          attribute === "type" ||
-          attribute === "action" ||
-          attribute === "name" ||
-          attribute === "autocomplete" ||
-          attribute === "role" ||
-          attribute === "class" ||
-          attribute === "id" ||
-          attribute === "src"
-        )
-          attrs[attribute] = lower.slice(cursor, end);
-        cursor = end + 1;
       } else {
-        const valueStart = cursor;
+        end = cursor;
         while (
-          cursor < html.length &&
-          !("<>" + htmlWhitespace).includes(html[cursor])
+          end < html.length &&
+          !("<>" + htmlWhitespace).includes(html[end])
         )
-          cursor++;
-        if (
-          attribute === "type" ||
-          attribute === "action" ||
-          attribute === "name" ||
-          attribute === "autocomplete" ||
-          attribute === "role" ||
-          attribute === "class" ||
-          attribute === "id" ||
-          attribute === "src"
-        )
-          attrs[attribute] = lower.slice(valueStart, cursor);
+          end++;
       }
+      if (keep)
+        attrs[attribute] =
+          attribute === "id" || attribute === "form"
+            ? exactIdentifier(html.slice(cursor, end))
+            : lower.slice(cursor, end);
+      cursor = end + Number(quote === '"' || quote === "'");
     }
     if (html[cursor] !== ">") continue;
     cursor++;
@@ -148,16 +172,46 @@ function activeControls(body: string, collectText = false) {
       /^(?:p|div|section|h[1-6]|br|li)$/.test(tag)
     )
       visible.push("\n");
-    if (!closing && inert.length === 0) {
-      challenge ||=
-        /(?:^|\s)(?:g-recaptcha|h-captcha|cf-turnstile|cf-chl-[\w-]+|challenge-form)(?:\s|$)/.test(
-          `${attrs.class ?? ""} ${attrs.id ?? ""}`,
-        ) ||
-        (tag === "script" &&
-          /\/cdn-cgi\/challenge-platform\//.test(attrs.src ?? ""));
+    if (inert.length === 0) {
+      if (tag === "form") {
+        if (closing && activeForm) activeForm.closed = true;
+        activeForm = closing
+          ? undefined
+          : {
+              ...newCredentials(),
+              action: actionPath(attrs.action),
+              search: attrs.role === "search",
+              closed: false,
+            };
+        if (activeForm) forms.push(activeForm);
+      }
+      if (!closing) {
+        if (attrs.id && !ownersById.has(attrs.id) && !inertTags.has(tag)) {
+          ownersById.set(
+            attrs.id,
+            tag === "form" ? (activeForm ?? null) : null,
+          );
+        }
+        const marker = `${(attrs.id ?? "").toLowerCase()} ${attrs.class ?? ""}`;
+        widget ||=
+          /(?:^|\s)(?:g-recaptcha|h-captcha|cf-turnstile)(?:\s|$)/.test(marker);
+        challengeShell ||=
+          /(?:^|\s)(?:cf-chl-[\w-]+|challenge-form)(?:\s|$)/.test(marker) ||
+          (tag === "script" &&
+            /\/cdn-cgi\/challenge-platform\//.test(attrs.src ?? ""));
+        if (associationTags.has(tag)) {
+          if (Object.hasOwn(attrs, "form")) {
+            // Forward references resolve after the same bounded scan. Explicit IDs never inherit the enclosing form.
+            const linked = external.get(attrs.form) ?? newCredentials();
+            external.set(attrs.form, linked);
+            recordControl(linked, tag, attrs);
+          } else if (activeForm) {
+            recordControl(activeForm, tag, attrs);
+          }
+        }
+      }
     }
     if (!closing && rawTextTags.has(tag)) {
-      // Raw-text elements may contain strings that look like complete tags.
       const endTag = `</${tag}`;
       let end = lower.indexOf(endTag, cursor);
       while (
@@ -166,57 +220,87 @@ function activeControls(body: string, collectText = false) {
       ) {
         end = lower.indexOf(endTag, end + endTag.length);
       }
+      if (tag === "script" && inert.length === 0) {
+        challengeShell ||= /\b(?:window\.)?_cf_chl_opt\b\s*=/.test(
+          lower.slice(cursor, end === -1 ? undefined : end),
+        );
+      }
       if (end === -1) break;
       cursor = end;
     } else if (inertTags.has(tag)) {
       if (!closing) inert.push(tag);
       else if (inert.at(-1) === tag) inert.pop();
-    } else if (inert.length === 0 && tag === "form") {
-      if (closing && inForm) {
-        const settingsForm =
-          /\/(?:search|settings|profile|preferences|change-password|reset-password)(?:\/|$)/i.test(
-            action,
-          );
-        login ||=
-          !settingsForm &&
-          !searchForm &&
-          (password || (identity && loginPath.test(action)));
-      }
-      inForm = !closing;
-      action = `/${(attrs.action ?? "").trim().split(/[?#]/, 1)[0]}`;
-      password = false;
-      identity = false;
-      searchForm = attrs.role === "search";
-    } else if (inert.length === 0 && !closing && tag === "input" && inForm) {
-      password ||=
-        attrs.type === "password" && attrs.autocomplete !== "new-password";
-      identity ||=
-        attrs.type !== "search" &&
-        (attrs.type === "email" ||
-          /^(?:username|email|login|signin|identifier)$/.test(
-            attrs.name ?? "",
-          ));
     }
   }
-  return { login, challenge, visibleText: visible.join("") };
+  for (const [id, linked] of external) {
+    const form = ownersById.get(id);
+    if (!form) continue;
+    form.password ||= linked.password;
+    form.identity ||= linked.identity;
+    form.loginSubmit ||= linked.loginSubmit;
+  }
+  const login = forms.some(
+    (form) =>
+      form.closed &&
+      !form.search &&
+      !/\/(?:search|settings|profile|preferences|change-password|reset-password)(?:\/|$)/i.test(
+        form.action,
+      ) &&
+      (form.password ||
+        (form.identity && (form.loginSubmit || loginPath.test(form.action)))),
+  );
+  return { login, widget, challengeShell, visibleText: visible.join("") };
 }
 
-function detectBlock(
+function recordControl(
+  evidence: Credentials,
+  tag: string,
+  attrs: Record<string, string>,
+) {
+  if (tag === "input") {
+    evidence.password ||=
+      attrs.type === "password" && attrs.autocomplete !== "new-password";
+    evidence.identity ||=
+      attrs.type !== "search" &&
+      (attrs.type === "email" ||
+        /^(?:username|email|login|signin|identifier)$/.test(attrs.name ?? ""));
+  }
+  if (
+    (tag === "button" && (!attrs.type || attrs.type === "submit")) ||
+    (tag === "input" && attrs.type === "submit")
+  ) {
+    evidence.loginSubmit ||= loginPath.test(actionPath(attrs.formaction));
+  }
+}
+
+type PageAssessment =
+  | { kind: "readable" | "unresolved_wall" }
+  | { kind: "wall"; reason: "login_wall_detected" | "captcha_detected" };
+
+function classifyPage(
   body: string,
   status: number,
   url: URL,
   redirected: boolean,
   article?: { text: string; title: string },
   html = false,
-) {
+): PageAssessment {
   const accessDenied = status === 401 || status === 403;
   const authRoute =
     (accessDenied || redirected) &&
     (loginPath.test(url.pathname) || /^\/auth\/?$/.test(url.pathname));
-  const inspected =
-    html && !article?.text ? activeControls(body, true) : undefined;
-  const content =
-    article?.text || inspected?.visibleText || (/^\s*</.test(body) ? "" : body);
+  const markup =
+    html ||
+    /^\s*<(?:!doctype html|html|head|body|main|title|div|script|form)\b/i.test(
+      body,
+    );
+  const visible =
+    markup && (!html || !article?.text)
+      ? activeControls(body, true)
+      : undefined;
+  const content = visible
+    ? visible.visibleText
+    : article?.text || (/^\s*</.test(body) ? "" : body);
   const paragraphs = content
     .split(/\n\s*\n/)
     .map((part) => part.trim())
@@ -246,21 +330,54 @@ function detectBlock(
     (proseLength >= content.length / 2 || substantialParagraphs >= 2);
 
   // Keep educational material, even when it quotes the same instructions as a gate.
-  if (!accessDenied && readable) return;
+  if (!accessDenied && readable) return { kind: "readable" };
 
-  const controls = inspected ?? (html ? activeControls(body) : undefined);
+  const inspected = visible ?? (markup ? activeControls(body) : undefined);
+  const shellReference =
+    /(?:^|\n)\s*(?:[#>*-]+\s*)?(?:cf-chl-[\w-]+|__cf_chl_[\w-]+|(?:window\.)?_cf_chl_opt\s*=|\/cdn-cgi\/challenge-platform\/)/i.test(
+      content,
+    );
+  const shellHeading =
+    /(?:^|\n)\s*(?:#+\s*)?(?:just a moment|attention required|checking your browser)(?:[.!…]*|\s*\|\s*cloudflare)\s*(?:\n|$)/i;
+  const challengeHeading =
+    shellHeading.test(content) || shellHeading.test(article?.title ?? "");
   const challengeReference =
-    /\b(?:cf-chl-[\w-]+|cloudflare ray id\s*[:：]\s*[a-f\d]+)\b/i.test(content);
-  if (!accessDenied && !authRoute && auth && challenge) return;
+    /(?:\bcloudflare ray id\s*[:：]|\b(?:cloudflare turnstile challenge|enable javascript and cookies)\b)/i.test(
+      content,
+    );
+  const confirmedShell =
+    inspected?.challengeShell ||
+    shellReference ||
+    (challengeHeading && (challengeReference || inspected?.widget));
   if (
-    challenge ||
-    (accessDenied && (challengeReference || controls?.challenge))
+    confirmedShell ||
+    (accessDenied && (challengeReference || inspected?.widget))
   ) {
-    throw new Failure("captcha_detected");
+    return { kind: "wall", reason: "captcha_detected" };
   }
-  if (authRoute || auth || controls?.login) {
-    throw new Failure("login_wall_detected");
+  if (auth && challenge && !accessDenied && !authRoute)
+    return { kind: "unresolved_wall" };
+  if (challenge) return { kind: "wall", reason: "captcha_detected" };
+  if (authRoute || auth || inspected?.login)
+    return { kind: "wall", reason: "login_wall_detected" };
+  if (
+    challengeHeading ||
+    challengeReference ||
+    inspected?.widget ||
+    /(?:^|\n)\s*(?:#+\s*)?(?:access denied|authentication required|security check|checking access)[.!…]*\s*(?:\n|$)/i.test(
+      content,
+    )
+  ) {
+    return { kind: "unresolved_wall" };
   }
+  return { kind: "readable" };
+}
+
+function requireReadable(...args: Parameters<typeof classifyPage>) {
+  const assessment = classifyPage(...args);
+  if (assessment.kind === "wall") throw new Failure(assessment.reason);
+  if (assessment.kind === "unresolved_wall")
+    throw new Failure("unresolved_wall");
 }
 
 function extractHtml(html: string) {
@@ -309,7 +426,7 @@ async function direct(url: URL, signal: AbortSignal): Promise<Page> {
       /html|xhtml/i.test(contentType) ||
       /^\s*(?:<!doctype html|<html\b)/i.test(body);
     if (response.status !== 200) {
-      detectBlock(
+      requireReadable(
         body,
         response.status,
         target,
@@ -323,7 +440,7 @@ async function direct(url: URL, signal: AbortSignal): Promise<Page> {
     try {
       article = html ? extractHtml(body) : { text: body.trim(), title: "" };
     } catch {
-      detectBlock(
+      requireReadable(
         body,
         response.status,
         target,
@@ -339,7 +456,7 @@ async function direct(url: URL, signal: AbortSignal): Promise<Page> {
       !/^(?:text\/|application\/(?:json|[\w.+-]+\+json))/i.test(contentType)
     )
       throw new Failure("unsupported_content_type");
-    detectBlock(
+    requireReadable(
       body,
       response.status,
       target,
@@ -450,7 +567,7 @@ async function firecrawl(
     signal,
   );
   const content = text(data.markdown);
-  detectBlock(content, pageStatus, target, target.href !== url.href, {
+  requireReadable(content, pageStatus, target, target.href !== url.href, {
     text: content,
     title: text(metadata.title),
   });
@@ -473,7 +590,7 @@ async function anysearch(
   const call = await openAnySearch(key, signal);
   const page = await anySearchExtract(call, url.href);
   const target = await remoteTarget(page.url, url, signal);
-  detectBlock(page.text, 200, target, target.href !== url.href, page);
+  requireReadable(page.text, 200, target, target.href !== url.href, page);
   if (apacheOrNginxStatus.test(page.text))
     throw new Failure(page.text.includes("404") ? "http_404" : "http_410");
   return { text: page.text, title: page.title, url: target.href, status: 200 };

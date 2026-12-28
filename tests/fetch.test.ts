@@ -721,3 +721,146 @@ it("recognizes a visible authentication directive in a direct HTML 403", async (
     status: "auth_required",
   });
 });
+
+it("falls through direct and Firecrawl unresolved responses to readable AnySearch content", async () => {
+  const uncertain =
+    "Sign in to continue viewing this page.\n\nVerify you are human.";
+  direct(
+    `<html><body><main><p>${uncertain.replace("\n\n", "</p><p>")}</p></main></body></html>`,
+  );
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (endpoint: string, init?: RequestInit) => {
+      if (endpoint.includes("firecrawl"))
+        return jsonResponse({ data: { markdown: uncertain } });
+      return mockMcp(init, () => ({
+        structuredContent: { content: article, url },
+      }));
+    }),
+  );
+  expect(await runFetch({ url }, config)).toMatchObject({
+    status: "ok",
+    engine_used: "anysearch",
+    fallback_trace: [
+      { engine: "direct", status: "unresolved_wall" },
+      { engine: "firecrawl", status: "unresolved_wall" },
+      { engine: "anysearch", status: "ok" },
+    ],
+  });
+});
+
+it("reports an unresolved tier failure when the last extractor returns an ambiguous shell", async () => {
+  const uncertain = "# Just a moment";
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (endpoint: string, init?: RequestInit) => {
+      if (endpoint.includes("firecrawl"))
+        return jsonResponse({ data: { markdown: uncertain } });
+      return mockMcp(init, () => ({
+        structuredContent: { content: uncertain, url },
+      }));
+    }),
+  );
+  expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+    status: "error",
+    reason: "unresolved_wall",
+    fallback_trace: [
+      { engine: "firecrawl", status: "unresolved_wall" },
+      { engine: "anysearch", status: "unresolved_wall" },
+    ],
+  });
+});
+
+it.each(["direct", "firecrawl", "anysearch"] as const)(
+  "recognizes a real HTTP 200 challenge shell from %s",
+  async (engine) => {
+    const challengeHtml =
+      '<html><head><title>Just a moment</title><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></head><body><div id="cf-chl-widget-123">Please wait.</div></body></html>';
+    const extracted =
+      "# Just a moment\n\nPlease wait.\n\nCloudflare Ray ID: abcd1234";
+    if (engine === "direct") direct(challengeHtml);
+    else mockExtractor(engine, extracted);
+    expect(
+      await runFetch(
+        { url, mode: engine === "direct" ? "fast" : "render" },
+        config,
+      ),
+    ).toMatchObject({
+      status: "captcha_blocked",
+      reason: "captcha_detected",
+      fallback_trace: expect.arrayContaining([
+        { engine, status: "captcha_detected" },
+      ]),
+    });
+  },
+);
+
+it.each(extractors)(
+  "detects a raw HTML challenge shell returned by %s",
+  async (engine) => {
+    mockExtractor(
+      engine,
+      "<html><body><script>window._cf_chl_opt = {};</script><p>Please wait.</p></body></html>",
+    );
+    expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+      status: "captcha_blocked",
+    });
+  },
+);
+
+it.each([
+  [
+    '<form id="Login-Form"></form><input type="password" form="Login-Form">',
+    "auth_required",
+  ],
+  [
+    '<input type="password" form="login-form"><form id="login-form"></form>',
+    "auth_required",
+  ],
+  [
+    '<form id="outer" action="/signin"><input type="password" form="other-form"></form><form id="other-form" action="/account/settings"></form>',
+    "error",
+  ],
+  [
+    '<form id="outer"><input type="password" form="missing-form"></form>',
+    "error",
+  ],
+  [
+    '<form id="Login-Form"><input type="password" form="login-form"></form>',
+    "error",
+  ],
+  ['<form id="login-form"><input type="password" form=""></form>', "error"],
+  [
+    '<template><form id="login-form"></form></template><input type="password" form="login-form">',
+    "error",
+  ],
+  [
+    '<div id="login-form"></div><form id="login-form"></form><input type="password" form="login-form">',
+    "error",
+  ],
+  [
+    '<form id="login&#45;form"></form><input type="password" form="login-form">',
+    "auth_required",
+  ],
+  [
+    '<button form="login" formaction="/signin">Continue</button><form id="login"><input type="email"></form>',
+    "auth_required",
+  ],
+  [
+    '<form id="outer"><input type="email"><button form="missing" formaction="/signin">Continue</button></form>',
+    "error",
+  ],
+])("resolves explicit form ownership in %s", async (markup, status) => {
+  direct(`<html><body>${markup}</body></html>`, 403);
+  expect(await runFetch({ url, mode: "fast" }, keyless)).toMatchObject({
+    status,
+    reason: status === "auth_required" ? "login_wall_detected" : "http_403",
+  });
+});
+
+it("checks a challenge script within the scan budget even when its end tag is absent", async () => {
+  direct("<html><head><script>window._cf_chl_opt = {};", 200);
+  expect(await runFetch({ url, mode: "fast" }, keyless)).toMatchObject({
+    status: "captcha_blocked",
+  });
+});

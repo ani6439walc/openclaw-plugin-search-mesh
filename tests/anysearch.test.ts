@@ -530,3 +530,45 @@ it.each([true, false])(
     );
   },
 );
+
+it("keeps independent requirements after negated route conditions", async () => {
+  const markdown = [
+    "| sub_domain | description | params |",
+    "| --- | --- | --- |",
+    "| code.comma | No account required, requires stock ticker | query: string |",
+    "| code.semicolon | Does not require API key; must provide repository URL | none |",
+    "| code.but | Does not require auth but requires a ticker | none |",
+    "| code.and | Does not require login and needs a region | none |",
+    "| code.while | No login required while the route needs a date | none |",
+    "| code.however | Does not require auth however requires an ID | none |",
+    "| code.open | No login required | none |",
+    "| code.docs | Does not require an API key. Search docs | query: string |",
+  ].join("\n");
+  const routes = vi.fn();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (!url.includes("anysearch")) return jsonResponse({}, 429);
+      return mockMcp(init, (name, args) => {
+        if (name === "get_sub_domains")
+          return { content: [{ type: "text", text: markdown }] };
+        routes(name, args);
+        return { structuredContent: { results: [sample] } };
+      });
+    }),
+  );
+  expect(
+    (await createSearch()({ query: "docs", mode: "tech" }, config)).results,
+  ).toEqual([sample]);
+  const route = { query: "docs", max_results: 5, domain: "code" };
+  expect(routes).toHaveBeenCalledExactlyOnceWith("batch_search", {
+    queries: [
+      { ...route, sub_domain: "code.open" },
+      {
+        ...route,
+        sub_domain: "code.docs",
+        sub_domain_params: { query: "docs" },
+      },
+    ],
+  });
+});
