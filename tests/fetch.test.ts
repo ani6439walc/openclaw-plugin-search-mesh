@@ -1547,3 +1547,50 @@ it.each(
     });
   },
 );
+
+const multilineWaitingTitles = [
+  "Example\nJust a moment...",
+  "Just a moment...\nCloudflare",
+] as const;
+
+it.each(
+  extractors.flatMap((engine) =>
+    multilineWaitingTitles.map((title) => ({ engine, title })),
+  ),
+)(
+  "recognizes a waiting heading in a multiline title from $engine ($title)",
+  async ({ engine, title }) => {
+    mockExtractor(engine, "Please wait.", title);
+    const result = await runFetch({ url, mode: "render" }, config);
+    expect(result).toMatchObject({
+      status: "error",
+      reason: "unresolved_wall",
+    });
+    expect(result.fallback_trace).toContainEqual({
+      engine,
+      status: "unresolved_wall",
+    });
+  },
+);
+
+it.each(
+  extractors.flatMap((engine) =>
+    ["\n: cf123abc", "\n:\ncf123abc"].map((suffix) => ({ engine, suffix })),
+  ),
+)(
+  "recognizes a wrapped Ray ID as corroborating shell evidence from $engine",
+  async ({ engine, suffix }) => {
+    mockExtractor(
+      engine,
+      `Please wait.\n\nCloudflare Ray ID${suffix}`,
+      "Just a moment...",
+    );
+    expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+      status: "captcha_blocked",
+      reason: "captcha_detected",
+      fallback_trace: expect.arrayContaining([
+        { engine, status: "captcha_detected" },
+      ]),
+    });
+  },
+);

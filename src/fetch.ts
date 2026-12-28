@@ -481,7 +481,8 @@ function classifyPage(
   const content = normalizeWallText(
     htmlSyntax ? page.text : normalizeMarkdownListPrefixes(page.text),
   );
-  const title = foldWhitespace(extractorTitle || page.title);
+  const titleLines = normalizeWallText(extractorTitle || page.title);
+  const title = foldWhitespace(titleLines);
   const extracted =
     articleProse === undefined ? undefined : normalizeWallText(articleProse);
   const proseText = extracted ?? content;
@@ -536,10 +537,11 @@ function classifyPage(
     /^(?:#+ ?)?(?:just a moment|attention required|checking your browser)[.!…]*(?: ?\| ?cloudflare)?$/i;
   const heading =
     contentLines.some((line) => shellHeading.test(line)) ||
-    shellHeading.test(title);
+    shellHeading.test(title) ||
+    titleLines.split("\n").some((line) => shellHeading.test(line));
   const guidance = challengeGuidance.test(content);
   const provider =
-    /\b(?:cloudflare ray id ?[:：]|cloudflare turnstile challenge\b)/i.test(
+    /\b(?:cloudflare ray id[ \n]?[:：][ \n]?[a-f\d]+\b|cloudflare turnstile challenge\b)/i.test(
       content,
     );
   const marker = shellReference || page.shellMarker;
