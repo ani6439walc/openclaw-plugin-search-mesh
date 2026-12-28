@@ -433,3 +433,128 @@ it("keeps an article with a separate login form and challenge widget in the foot
     engine_used: "direct",
   });
 });
+
+const extractors = ["firecrawl", "anysearch"] as const;
+
+function mockExtractor(
+  engine: (typeof extractors)[number],
+  content: string,
+  title?: string,
+) {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (endpoint: string, init?: RequestInit) => {
+      if (endpoint.includes("firecrawl")) {
+        return engine === "firecrawl"
+          ? jsonResponse({ data: { markdown: content, metadata: { title } } })
+          : jsonResponse({}, 503);
+      }
+      return mockMcp(init, () => ({
+        structuredContent: { content, title, url },
+      }));
+    }),
+  );
+}
+
+it.each(
+  extractors.flatMap((engine) =>
+    [
+      "Sign in",
+      "Login",
+      "Verify you are human",
+      "Just a moment | Cloudflare",
+    ].map((title) => ({ engine, title })),
+  ),
+)(
+  "keeps independent prose from $engine despite the heading $title",
+  async ({ engine, title }) => {
+    const content = [
+      `# ${title}`,
+      "The researchers published two sets of measurements. They compared the results across four regions and recorded the differences in an open dataset.",
+      "An independent team repeated the work under different conditions. It found the same pattern and documented the procedure in a journal supplement.",
+      "The archived results include estimates for each observation. They also include a log of instruments and a record of the calibration schedule.",
+    ].join("\n\n");
+    mockExtractor(engine, content, title);
+    expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+      status: "ok",
+      engine_used: engine,
+      text: content,
+    });
+  },
+);
+
+it.each(
+  extractors.flatMap((engine) =>
+    [
+      {
+        status: "auth_required",
+        reason: "login_wall_detected",
+        content: [
+          "This service keeps your settings synchronized across authorized devices. Your account preferences determine where you can access information.",
+          "You must be signed in to access this area. Authenticate with your organization and provide your credentials through its single sign-on provider.",
+          "Cookies are required for secure login and to remember this device. Consult your organization's privacy policy for details about your browser session.",
+        ],
+      },
+      {
+        status: "captcha_blocked",
+        reason: "captcha_detected",
+        content: [
+          "Your connection is being reviewed before the requested information can be displayed. Your browser will take a moment to load the next screen.",
+          "Please confirm that you are not a robot and complete the browser challenge. The result will be used to approve your request.",
+          "Enable JavaScript and cookies to continue. This security verification is required before the browser can proceed to the destination.",
+        ],
+      },
+    ].map((wall) => ({ engine, ...wall })),
+  ),
+)(
+  "recognizes a prose-only $status page from $engine",
+  async ({ engine, status, reason, content }) => {
+    mockExtractor(engine, content.join("\n\n"));
+    expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+      status,
+      reason,
+    });
+  },
+);
+
+it("does not combine a closed form with a standalone password input and a second form", async () => {
+  direct(
+    "<html><head><title>Demo</title></head><body><form action='/search'></form><input type='password'><form action='/feedback'></form></body></html>",
+  );
+  expect(await runFetch({ url, mode: "fast" }, keyless)).toMatchObject({
+    status: "error",
+    reason: "insufficient_content",
+  });
+});
+
+it.each(["/accounts/signin?step=1", "signin"])(
+  "checks the login action %s within its own form",
+  async (action) => {
+    direct(
+      `<html><body><form action="${action}"><input type="email"></form></body></html>`,
+    );
+    expect(await runFetch({ url, mode: "fast" }, keyless)).toMatchObject({
+      status: "auth_required",
+      reason: "login_wall_detected",
+    });
+  },
+);
+
+it("finishes bounded form scanning on hundreds of kilobytes of HTML", async () => {
+  const noise = "<form><input type='search'></form>".repeat(12_000);
+  // A non-200 response exercises the scanner without running article extraction.
+  direct(`<html><body>${noise}</body></html>`, 403);
+  const start = performance.now();
+  expect(await runFetch({ url, mode: "fast" }, keyless)).toMatchObject({
+    status: "error",
+    reason: "http_403",
+  });
+  expect(performance.now() - start).toBeLessThan(1500);
+  direct(
+    `<html><body>İ<form action="/signin"><input type="password"></form>${noise}</body></html>`,
+    403,
+  );
+  expect(await runFetch({ url, mode: "fast" }, keyless)).toMatchObject({
+    status: "auth_required",
+  });
+});

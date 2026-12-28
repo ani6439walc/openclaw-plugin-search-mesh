@@ -315,9 +315,15 @@ it("uses the vendor params column and batches only routes with satisfiable param
     "| code.author | Find an author | author (required), date (optional) |",
     "| code.quote | Quote | ticker |",
     "| code.date | Exact date | date: required |",
-    "| code.docs | Search docs | query, limit, language (optional) |",
+    "| code.tickers | Lookup | query (ticker symbol) |",
+    "| code.url | Lookup | query: url |",
+    "| code.modes | Lookup | limit: enum(1, 5) |",
+    "| code.contractless | Lookup | query |",
+    "| code.stock | Lookup | query: stock_code |",
+    "| code.decorated | Lookup | query: string* |",
+    "| code.docs | Search docs | `query`: `string`, limit (integer), language (optional) |",
     "| code.qa | Search questions | None |",
-    "| code.git | Search repositories | count, path (string, optional) |",
+    "| code.git | Search repositories | count: number, path (string, optional) |",
   ].join("\n");
   const searchRequest = vi.fn();
   vi.stubGlobal(
@@ -346,6 +352,86 @@ it("uses the vendor params column and batches only routes with satisfiable param
       },
       { ...base, sub_domain: "code.qa" },
       { ...base, sub_domain: "code.git", sub_domain_params: { count: 2 } },
+    ],
+  });
+});
+
+it("rejects constraints advertised by structured discovery even when the type matches", async () => {
+  const searchRequest = vi.fn();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (!url.includes("anysearch")) return jsonResponse({}, 429);
+      return mockMcp(init, (name, args) => {
+        if (name === "get_sub_domains")
+          return {
+            structuredContent: {
+              sub_domains: [
+                {
+                  name: "code.ticker",
+                  parameters: [
+                    {
+                      name: "query",
+                      type: "string",
+                      format: "ticker",
+                      required: true,
+                    },
+                  ],
+                },
+                {
+                  name: "code.enum",
+                  parameters: [
+                    {
+                      name: "limit",
+                      type: "integer",
+                      enum: [2, 4],
+                      required: true,
+                    },
+                  ],
+                },
+                {
+                  name: "code.description",
+                  parameters: [
+                    {
+                      name: "query",
+                      type: "string",
+                      description: "Canonical repository URL",
+                      required: true,
+                    },
+                  ],
+                },
+                {
+                  name: "code.docs",
+                  parameters: [
+                    { name: "query", type: "string", required: true },
+                  ],
+                },
+                {
+                  name: "code.qa",
+                  parameters: [
+                    { name: "author", type: "string", required: false },
+                  ],
+                },
+              ],
+            },
+          };
+        searchRequest(name, args);
+        return { structuredContent: { results: [sample] } };
+      });
+    }),
+  );
+  expect(
+    (await createSearch()({ query: "routing", mode: "tech" }, config)).results,
+  ).toEqual([sample]);
+  const base = { query: "routing", domain: "code", max_results: 5 };
+  expect(searchRequest).toHaveBeenCalledExactlyOnceWith("batch_search", {
+    queries: [
+      {
+        ...base,
+        sub_domain: "code.docs",
+        sub_domain_params: { query: "routing" },
+      },
+      { ...base, sub_domain: "code.qa" },
     ],
   });
 });

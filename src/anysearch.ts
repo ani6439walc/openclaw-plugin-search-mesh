@@ -127,7 +127,12 @@ export async function openAnySearch(key: string, signal: AbortSignal) {
 }
 
 type Call = Awaited<ReturnType<typeof openAnySearch>>;
-type Subdomain = { name: string; required: string[] };
+type Parameter = {
+  name: string;
+  required: boolean;
+  declaration: string | Record<string, unknown>;
+};
+type Subdomain = { name: string; parameters: Parameter[] };
 
 function markdownTables(markdown: string) {
   const tables: Record<string, string>[][] = [];
@@ -143,7 +148,7 @@ function markdownTables(markdown: string) {
       .trim()
       .replace(/^\||\|$/g, "")
       .split(/(?<!\\)\|/)
-      .map((cell) => cell.replace(/[`*]/g, "").trim());
+      .map((cell) => cell.trim().replace(/^\*\*(.*)\*\*$/, "$1"));
     if (cells.every((cell) => /^:?-{3,}:?$/.test(cell))) {
       if (headers.length !== cells.length) continue;
       current = [];
@@ -159,19 +164,101 @@ function markdownTables(markdown: string) {
   return tables.flat();
 }
 
-function requiredParams(markdown: string) {
-  const listed = [
-    ...markdown.matchAll(/^-\s+`([\w-]+)`[^\n]*\(required\)/gim),
-  ].map((match) => match[1]);
+function unquoteMarkdown(value: string) {
+  return value.replace(/`([^`]+)`/g, "$1");
+}
+
+function markdownParameter(declaration: string, required?: boolean): Parameter {
+  const value = unquoteMarkdown(declaration);
+  return {
+    name: value.match(/^[\w-]+/)?.[0] ?? "",
+    required:
+      required ??
+      !/^[\w-]+\?|\(\s*optional\s*\)|\([^)]*,\s*optional\s*\)|:\s*optional$/i.test(
+        value,
+      ),
+    declaration,
+  };
+}
+
+function sectionParameters(markdown: string): Parameter[] {
+  const listed = [...markdown.matchAll(/^-\s+`([\w-]+)`([^\n]*)/gm)].map(
+    ([, name, details]) =>
+      markdownParameter(
+        name + details,
+        /\(required\)/i.test(details) || !/\boptional\b/i.test(details),
+      ),
+  );
   const tabular = markdownTables(markdown).flatMap((row) => {
-    const parameter =
-      row.parameter ?? row.parametername ?? row.param ?? row.name;
-    return parameter &&
-      /^(?:yes|true|required|✅|✓|✔)$/i.test(row.required ?? row.type ?? "")
-      ? [parameter]
+    const name = row.parameter ?? row.parametername ?? row.param ?? row.name;
+    return name
+      ? [
+          {
+            name: unquoteMarkdown(name),
+            required: /^(?:yes|true|required|✅|✓|✔)$/i.test(
+              row.required ?? row.type ?? "",
+            ),
+            declaration: row,
+          },
+        ]
       : [];
   });
-  return [...new Set([...listed, ...tabular])];
+  return [...listed, ...tabular];
+}
+
+function parameterContract(parameter: Parameter): string | undefined {
+  if (typeof parameter.declaration === "string") {
+    const suffix = unquoteMarkdown(parameter.declaration)
+      .slice(parameter.name.length)
+      .replace(/\(\s*required\s*\)/gi, "")
+      .replace(/,\s*required\s*\)$/i, ")")
+      .trim();
+    if (!suffix) return "";
+    const match = /^(?::\s*(.+)|\(([^()]*)\))$/.exec(suffix);
+    return (match?.[1] ?? match?.[2])?.trim().toLowerCase();
+  }
+  const declaration = parameter.declaration;
+  // Extra schema fields may impose a format, enum, range, or other constraint.
+  const fields = Object.keys(declaration).filter(
+    (name) =>
+      ![
+        "name",
+        "parameter",
+        "parametername",
+        "param",
+        "required",
+        "type",
+      ].includes(name),
+  );
+  if (fields.some((field) => declaration[field] !== "")) return;
+  if (declaration.type === undefined) return "";
+  return unquoteMarkdown(text(declaration.type)).toLowerCase();
+}
+
+function parameterValue(
+  parameter: Parameter,
+  subdomain: string,
+  query: string,
+  count: number,
+) {
+  const contract = parameterContract(parameter);
+  if (
+    parameter.name === "query" &&
+    ["string", "text", "free text", "free-text string"].includes(contract ?? "")
+  )
+    return query;
+  if (
+    ["limit", "count"].includes(parameter.name) &&
+    ["number", "integer", "int"].includes(contract ?? "")
+  )
+    return count;
+  // This vendor route documents the fixed discovery mode used by image search.
+  if (
+    subdomain === "resource.image" &&
+    parameter.name === "type" &&
+    contract === ""
+  )
+    return "discover";
 }
 
 function discover(result: ToolResult, domain: string): Subdomain[] {
@@ -189,50 +276,48 @@ function discover(result: ToolResult, domain: string): Subdomain[] {
     .map(record)
     .map((row) => ({
       name: text(row.sub_domain ?? row.name),
-      required: rows(row.parameters)
+      parameters: rows(row.parameters)
         .map(record)
-        .filter((param) => param.required === true)
-        .map((param) => text(param.name)),
+        .map((parameter) => ({
+          name: text(parameter.name),
+          required: parameter.required !== false,
+          declaration: parameter,
+        })),
     }))
     .filter((entry) => validName(entry.name));
-  if (named.length) return named;
+
   const markdown = toolText(result);
   const headingEntries = markdown
     .split(/^#{3,6}\s+/m)
     .slice(1)
     .map((section) => ({
       name: section.split(/\s/, 1)[0].replace(/[`*]/g, ""),
-      required: requiredParams(section),
+      parameters: sectionParameters(section),
     }));
   const tableEntries = markdownTables(markdown).map((row) => {
-    const required = [
+    const parameters = [
       row.requiredparameters ?? row.requiredparams ?? row.required,
       row.params ?? row.parameters,
     ].flatMap((field) =>
       (field ?? "").split(/[,;](?![^()]*\))|<br\s*\/?>/i).flatMap((value) => {
         const parameter = value.trim();
         if (!parameter || /^(?:none|n\/a|[-–—]+)$/i.test(parameter)) return [];
-        if (
-          /\([^)]*\boptional\b[^)]*\)|:\s*optional\b|^[\w-]+\?/i.test(parameter)
-        )
-          return [];
-        // Unqualified parameters are required. An unknown declaration stays ineligible.
-        return [parameter.match(/^[\w-]+/)?.[0] ?? parameter];
+        return [markdownParameter(parameter)];
       }),
     );
-    return { name: row.subdomain ?? row.subdomainname ?? "", required };
+    return {
+      name: unquoteMarkdown(row.subdomain ?? row.subdomainname ?? ""),
+      parameters,
+    };
   });
-  const found = new Map<string, Set<string>>();
-  for (const { name, required } of [...headingEntries, ...tableEntries]) {
+  const found = new Map<string, Parameter[]>();
+  for (const { name, parameters } of named.length
+    ? named
+    : [...headingEntries, ...tableEntries]) {
     if (!validName(name)) continue;
-    const merged = found.get(name) ?? new Set<string>();
-    required.forEach((parameter) => merged.add(parameter));
-    found.set(name, merged);
+    found.set(name, [...(found.get(name) ?? []), ...parameters]);
   }
-  return [...found].map(([name, required]) => ({
-    name,
-    required: [...required],
-  }));
+  return [...found].map(([name, parameters]) => ({ name, parameters }));
 }
 
 function markdownRows(markdown: string) {
@@ -366,23 +451,25 @@ export function createAnySearch() {
       );
       const queries = selected
         .flatMap((entry) => {
-          const supported: Record<string, string | number> = {
-            query,
-            limit: count,
-            count,
-            ...(entry.name === "resource.image" ? { type: "discover" } : {}),
-          };
-          if (entry.required.some((param) => !Object.hasOwn(supported, param)))
-            return [];
-          const params = Object.fromEntries(
-            entry.required.map((param) => [param, supported[param]]),
+          const required = entry.parameters.filter(
+            (parameter) => parameter.required,
           );
+          const pairs = required.map(
+            (parameter) =>
+              [
+                parameter.name,
+                parameterValue(parameter, entry.name, query, count),
+              ] as const,
+          );
+          if (pairs.some(([, value]) => value === undefined)) return [];
           return [
             {
               ...generic,
               domain,
               sub_domain: entry.name,
-              ...(entry.required.length ? { sub_domain_params: params } : {}),
+              ...(pairs.length
+                ? { sub_domain_params: Object.fromEntries(pairs) }
+                : {}),
             },
           ];
         })
