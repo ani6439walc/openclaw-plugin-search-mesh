@@ -261,6 +261,10 @@ function hasAdditionalRequirements(description: string): boolean {
     "gi",
   );
   const content = unquoteMarkdown(description)
+    .replace(
+      /\bno (?:extra |additional |other )?(?:inputs?|params?|parameters?|args?|arguments?|fields?) (?:(?:is|are) )?(?:required|needed)\b/gi,
+      "",
+    )
     .replace(negative, "")
     .replace(
       /\b(?:input|query) (?:is|accepts) (?:an? )?(?:free[- ]text|natural[- ]language)(?: string| query)?\b/gi,

@@ -30,7 +30,9 @@ const loginPath = /\/(?:sign[-_]?in|log[-_]?in|authenticate)(?:\/|$)/i;
 const authGate =
   /^(?:(?:to (?:continue|view [\w ]+),\s*)?(?:please\s+)?(?:sign[ -]?in|log[ -]?in|subscribe) to (?:continue|read|view|access)\b|you (?:must|need to) (?:be (?:signed[ -]?in|logged[ -]?in|authenticated)|sign[ -]?in|log[ -]?in|authenticate)\b|(?:authentication|a subscription) is required to (?:continue|read|view|access)\b)/i;
 const captchaGate =
-  /^(?:(?:please\s+)?(?:verify|confirm|prove) (?:that )?you(?: are |['’]re )(?:a human|human|not a robot)\b|(?:please\s+)?(?:complete|pass) (?:the |a )?(?:(?:browser|security|human|robot) (?:check|verification|challenge)|captcha)\b|(?:checking|reviewing) (?:your browser|the security of your connection)\b|(?:please\s+)?enable javascript and cookies to continue\b|(?:human|browser|security) verification (?:is )?required\b)/i;
+  /^(?:(?:please\s+)?(?:verify|confirm|prove) (?:that )?you(?: are |['’]re )(?:a human|human|not a robot)\b|(?:please\s+)?(?:complete|pass) (?:the |a )?(?:(?:browser|security|human|robot) (?:check|verification|challenge)|captcha)\b|(?:human|browser|security) verification (?:is )?required\b)/i;
+const challengeGuidance =
+  /\benable javascript and cookies (?:to continue|so your browser can complete (?:this |the )?verification)\b/i;
 const wallExplanation =
   /^(?:why (?:am i seeing this|have i been blocked)|what can i do to resolve this|(?:you|your (?:request|connection|account|browser)) (?:have been|has been|is being|will (?:be|take)|must be)|this (?:page|website|service|security (?:verification|check)) (?:uses|is using|is required|keeps)|(?:the (?:action|result)|our security service) (?:you just performed|will be used|has blocked|protects)|(?:you can email|contact) (?:the (?:site|website) owner|your (?:administrator|organization))|cookies are required for|authenticate with your organization|consult your organization's privacy policy|your account (?:preferences|uses single sign-on)|your credentials are managed by|cloudflare is reviewing the security of your connection|(?:cloudflare )?ray id\b|performance (?:and|&) security by cloudflare)/i;
 
@@ -85,7 +87,8 @@ function activeControls(body: string, collectText = false) {
   const external = new Map<string, Credentials>();
   const inert: string[] = [];
   let widget = false;
-  let challengeShell = false;
+  let shellMarker = false;
+  let challengeRuntime = false;
   const visible: string[] = [];
 
   // Each scan consumes the tag or its attributes before moving on.
@@ -169,7 +172,7 @@ function activeControls(body: string, collectText = false) {
     if (
       collectText &&
       inert.length === 0 &&
-      /^(?:p|div|section|h[1-6]|br|li)$/.test(tag)
+      /^(?:p|div|section|title|h[1-6]|br|li)$/.test(tag)
     )
       visible.push("\n");
     if (inert.length === 0) {
@@ -193,12 +196,14 @@ function activeControls(body: string, collectText = false) {
           );
         }
         const marker = `${(attrs.id ?? "").toLowerCase()} ${attrs.class ?? ""}`;
-        widget ||=
-          /(?:^|\s)(?:g-recaptcha|h-captcha|cf-turnstile)(?:\s|$)/.test(marker);
-        challengeShell ||=
-          /(?:^|\s)(?:cf-chl-[\w-]+|challenge-form)(?:\s|$)/.test(marker) ||
-          (tag === "script" &&
-            /\/cdn-cgi\/challenge-platform\//.test(attrs.src ?? ""));
+        if (!inertTags.has(tag) && !rawTextTags.has(tag)) {
+          widget ||=
+            /(?:^|\s)(?:g-recaptcha|h-captcha|cf-turnstile)(?:\s|$)/.test(
+              marker,
+            );
+          shellMarker ||=
+            /(?:^|\s)(?:cf-chl-[\w-]+|challenge-form)(?:\s|$)/.test(marker);
+        }
         if (associationTags.has(tag)) {
           if (Object.hasOwn(attrs, "form")) {
             // Forward references resolve after the same bounded scan. Explicit IDs never inherit the enclosing form.
@@ -221,9 +226,11 @@ function activeControls(body: string, collectText = false) {
         end = lower.indexOf(endTag, end + endTag.length);
       }
       if (tag === "script" && inert.length === 0) {
-        challengeShell ||= /\b(?:window\.)?_cf_chl_opt\b\s*=/.test(
-          lower.slice(cursor, end === -1 ? undefined : end),
-        );
+        challengeRuntime ||=
+          /\/cdn-cgi\/challenge-platform\//.test(attrs.src ?? "") ||
+          /\b(?:window\.)?_cf_chl_opt\b\s*=/.test(
+            lower.slice(cursor, end === -1 ? undefined : end),
+          );
       }
       if (end === -1) break;
       cursor = end;
@@ -249,7 +256,13 @@ function activeControls(body: string, collectText = false) {
       (form.password ||
         (form.identity && (form.loginSubmit || loginPath.test(form.action)))),
   );
-  return { login, widget, challengeShell, visibleText: visible.join("") };
+  return {
+    login,
+    widget,
+    shellMarker,
+    challengeRuntime,
+    visibleText: visible.join(""),
+  };
 }
 
 function recordControl(
@@ -273,6 +286,27 @@ function recordControl(
   }
 }
 
+function removeMarkdownExamples(markdown: string): string {
+  let fence = "";
+  return markdown
+    .split(/\r?\n/)
+    .map((line) => {
+      const delimiter = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+      if (fence) {
+        if (delimiter?.startsWith(fence) && line.trim() === delimiter)
+          fence = "";
+        return "";
+      }
+      if (delimiter) {
+        fence = delimiter;
+        return "";
+      }
+      if (/^\s*>|^(?: {4}|\t)/.test(line)) return "";
+      return line.replace(/`+[^`]*`+/g, "");
+    })
+    .join("\n");
+}
+
 type PageAssessment =
   | { kind: "readable" | "unresolved_wall" }
   | { kind: "wall"; reason: "login_wall_detected" | "captcha_detected" };
@@ -289,25 +323,22 @@ function classifyPage(
   const authRoute =
     (accessDenied || redirected) &&
     (loginPath.test(url.pathname) || /^\/auth\/?$/.test(url.pathname));
+  const evidenceSource = html ? body : removeMarkdownExamples(body);
   const markup =
     html ||
-    /^\s*<(?:!doctype html|html|head|body|main|title|div|script|form)\b/i.test(
-      body,
+    /<(?:!--|\/?(?:!doctype|html|head|body|main|title|div|script|form|code|pre|template|noscript|textarea|style)\b)/i.test(
+      evidenceSource,
     );
-  const visible =
-    markup && (!html || !article?.text)
-      ? activeControls(body, true)
-      : undefined;
-  const content = visible
-    ? visible.visibleText
-    : article?.text || (/^\s*</.test(body) ? "" : body);
-  const paragraphs = content
+  const controls = markup ? activeControls(evidenceSource, true) : undefined;
+  // Evaluate article density on the extraction, but only active markup can supply gate evidence.
+  const content = controls?.visibleText ?? evidenceSource;
+  const proseText = !html && markup ? content : article?.text || content;
+  const paragraphs = proseText
     .split(/\n\s*\n/)
     .map((part) => part.trim())
     .filter(Boolean);
   const prose: number[] = [];
-  let auth = authGate.test(article?.title ?? "");
-  let challenge = captchaGate.test(article?.title ?? "");
+
   for (const paragraph of paragraphs) {
     if (/^(?:>|\x60{3}|~{3})/.test(paragraph)) continue;
     const heading = /^#{1,6}\s+/.test(paragraph);
@@ -316,9 +347,13 @@ function classifyPage(
       .replace(/^#{1,6}\s+/, "")
       .split(/(?<=[.!?])\s+|\n+/)) {
       const line = sentence.trim().replace(/^[-*]\s+/, "");
-      if (captchaGate.test(line)) challenge = true;
-      else if (authGate.test(line)) auth = true;
-      else if (!heading && !wallExplanation.test(line))
+      if (
+        !heading &&
+        !captchaGate.test(line) &&
+        !authGate.test(line) &&
+        !challengeGuidance.test(line) &&
+        !wallExplanation.test(line)
+      )
         independent += line.length;
     }
     prose.push(independent);
@@ -327,43 +362,53 @@ function classifyPage(
   const substantialParagraphs = prose.filter((length) => length >= 60).length;
   const readable =
     proseLength >= 200 &&
-    (proseLength >= content.length / 2 || substantialParagraphs >= 2);
+    (proseLength >= proseText.length / 2 || substantialParagraphs >= 2);
 
   // Keep educational material, even when it quotes the same instructions as a gate.
   if (!accessDenied && readable) return { kind: "readable" };
 
-  const inspected = visible ?? (markup ? activeControls(body) : undefined);
+  const lines = content
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((line) => line.trim().replace(/^#{1,6}\s+|^[-*]\s+/, ""));
+  const auth =
+    lines.some((line) => authGate.test(line)) ||
+    (!markup && authGate.test(article?.title ?? ""));
+  const challenge = lines.some((line) => captchaGate.test(line));
   const shellReference =
-    /(?:^|\n)\s*(?:[#>*-]+\s*)?(?:cf-chl-[\w-]+|__cf_chl_[\w-]+|(?:window\.)?_cf_chl_opt\s*=|\/cdn-cgi\/challenge-platform\/)/i.test(
+    /(?:^|\n)\s*(?:[#*-]+\s*)?(?:cf-chl-[\w-]+|__cf_chl_[\w-]+|(?:window\.)?_cf_chl_opt\s*=|\/cdn-cgi\/challenge-platform\/)/i.test(
       content,
     );
   const shellHeading =
     /(?:^|\n)\s*(?:#+\s*)?(?:just a moment|attention required|checking your browser)(?:[.!…]*|\s*\|\s*cloudflare)\s*(?:\n|$)/i;
-  const challengeHeading =
-    shellHeading.test(content) || shellHeading.test(article?.title ?? "");
-  const challengeReference =
-    /(?:\bcloudflare ray id\s*[:：]|\b(?:cloudflare turnstile challenge|enable javascript and cookies)\b)/i.test(
+  const heading =
+    shellHeading.test(content) ||
+    (!markup && shellHeading.test(article?.title ?? ""));
+  const guidance = challengeGuidance.test(content);
+  const provider =
+    /\b(?:cloudflare ray id\s*[:：]|cloudflare turnstile challenge\b)/i.test(
       content,
     );
+  const marker = shellReference || controls?.shellMarker;
+  const runtime = controls?.challengeRuntime;
+  const widget = controls?.widget;
+  // A shell needs distinct page-level signs. One provider reference, element, or script can occur on a normal page.
   const confirmedShell =
-    inspected?.challengeShell ||
-    shellReference ||
-    (challengeHeading && (challengeReference || inspected?.widget));
-  if (
-    confirmedShell ||
-    (accessDenied && (challengeReference || inspected?.widget))
-  ) {
-    return { kind: "wall", reason: "captcha_detected" };
-  }
+    (runtime && (marker || heading || guidance || provider || widget)) ||
+    ((marker || widget || provider) && (heading || guidance));
+  if (confirmedShell) return { kind: "wall", reason: "captcha_detected" };
   if (auth && challenge && !accessDenied && !authRoute)
     return { kind: "unresolved_wall" };
   if (challenge) return { kind: "wall", reason: "captcha_detected" };
-  if (authRoute || auth || inspected?.login)
+  if (authRoute || auth || controls?.login)
     return { kind: "wall", reason: "login_wall_detected" };
   if (
-    challengeHeading ||
-    challengeReference ||
-    inspected?.widget ||
+    heading ||
+    guidance ||
+    provider ||
+    marker ||
+    runtime ||
+    widget ||
+    /\b(?:captcha|recaptcha|hcaptcha|turnstile|cloudflare)\b/i.test(content) ||
     /(?:^|\n)\s*(?:#+\s*)?(?:access denied|authentication required|security check|checking access)[.!…]*\s*(?:\n|$)/i.test(
       content,
     )

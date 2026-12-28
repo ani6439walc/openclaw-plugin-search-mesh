@@ -170,11 +170,11 @@ it.each([
 });
 
 it.each([
-  "<div class='cf-turnstile'>",
-  "<div class='g-recaptcha'>",
-  "<div class='h-captcha'>",
+  "<div class='cf-turnstile'>Verify that you are human</div>",
+  "<div class='g-recaptcha'>Verify that you are human</div>",
+  "<div class='h-captcha'>Verify that you are human</div>",
   "Verify that you are human",
-])("stops on a CAPTCHA signal %s", async (body) => {
+])("stops on an explicit CAPTCHA instruction %s", async (body) => {
   direct(body, 403);
   const fetch = vi.fn();
   vi.stubGlobal("fetch", fetch);
@@ -800,7 +800,7 @@ it.each(extractors)(
   async (engine) => {
     mockExtractor(
       engine,
-      "<html><body><script>window._cf_chl_opt = {};</script><p>Please wait.</p></body></html>",
+      "<html><head><title>Just a moment</title></head><body><script>window._cf_chl_opt = {};</script><p>Please wait.</p></body></html>",
     );
     expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
       status: "captcha_blocked",
@@ -859,8 +859,120 @@ it.each([
 });
 
 it("checks a challenge script within the scan budget even when its end tag is absent", async () => {
-  direct("<html><head><script>window._cf_chl_opt = {};", 200);
+  direct(
+    "<html><head><title>Just a moment</title><script>window._cf_chl_opt = {};",
+    200,
+  );
   expect(await runFetch({ url, mode: "fast" }, keyless)).toMatchObject({
     status: "captcha_blocked",
+  });
+});
+
+const shellExample =
+  '<div id="cf-chl-example" class="cf-turnstile"><script src="/cdn-cgi/challenge-platform/example.js"></script><p>Verify you are human.</p></div>';
+
+const inertExamples = [
+  ["code", `<code>${shellExample}</code>`],
+  ["pre", `<pre>${shellExample}</pre>`],
+  ["template", `<template>${shellExample}</template>`],
+  ["comment", `<!-- ${shellExample} -->`],
+  ["textarea", `<textarea>${shellExample}</textarea>`],
+  ["style", `<style>/* ${shellExample} */</style>`],
+] as const;
+
+it.each(inertExamples)(
+  "keeps substantive prose with an inert %s challenge example",
+  async (_kind, example) => {
+    direct(
+      `<html><head><title>Challenge integration</title></head><body><article><p>${article}</p>${example}</article></body></html>`,
+    );
+    expect(await runFetch({ url, mode: "fast" }, keyless)).toMatchObject({
+      status: "ok",
+      engine_used: "direct",
+    });
+  },
+);
+
+it.each(inertExamples)(
+  "does not use an inert %s challenge example to corroborate a live waiting heading",
+  async (_kind, example) => {
+    direct(
+      `<html><head><title>Just a moment</title></head><body><h1>Just a moment</h1>${example}</body></html>`,
+    );
+    mockExtractor("firecrawl", article);
+    expect(await runFetch({ url }, config)).toMatchObject({
+      status: "ok",
+      engine_used: "firecrawl",
+      fallback_trace: [
+        { engine: "direct", status: "unresolved_wall" },
+        { engine: "firecrawl", status: "ok" },
+      ],
+    });
+  },
+);
+
+it.each([
+  ["plain label", "Turnstile", 200],
+  ["bare widget", '<div class="g-recaptcha"></div>', 403],
+  ["shell marker", '<div id="cf-chl-placeholder"></div>', 200],
+  ["inline runtime", "<script>window._cf_chl_opt = {};</script>", 200],
+  ["provider identifier", "Cloudflare Ray ID: abcd1234", 200],
+] as const)(
+  "continues fallback on a lone %s",
+  async (_kind, content, status) => {
+    direct(`<html><body>${content}</body></html>`, status);
+    mockExtractor("firecrawl", article);
+    expect(await runFetch({ url }, config)).toMatchObject({
+      status: "ok",
+      engine_used: "firecrawl",
+      fallback_trace: [
+        { engine: "direct", status: "unresolved_wall" },
+        { engine: "firecrawl", status: "ok" },
+      ],
+    });
+  },
+);
+
+it.each(extractors)(
+  "keeps %s Markdown challenge examples out of the gate evidence",
+  async (engine) => {
+    const example = [
+      "~~~html",
+      shellExample,
+      "",
+      "Verify you are human.",
+      "~~~",
+    ].join("\n");
+    mockExtractor(
+      engine,
+      `# Challenge integration\n\n${article}\n\n${example}`,
+    );
+    expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+      status: "ok",
+      engine_used: engine,
+    });
+  },
+);
+
+it("allows the last extractor to recover from an isolated Firecrawl challenge marker", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (endpoint: string, init?: RequestInit) => {
+      if (endpoint.includes("firecrawl"))
+        return jsonResponse({
+          data: { markdown: '<div id="cf-chl-placeholder"></div>' },
+        });
+      return mockMcp(init, () => ({
+        structuredContent: { content: article, url },
+      }));
+    }),
+  );
+  expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+    status: "ok",
+    engine_used: "anysearch",
+    fallback_trace: [
+      { engine: "firecrawl", status: "unresolved_wall" },
+      { engine: "anysearch", status: "ok" },
+    ],
   });
 });

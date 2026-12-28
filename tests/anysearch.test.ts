@@ -572,3 +572,40 @@ it("keeps independent requirements after negated route conditions", async () => 
     ],
   });
 });
+
+it("exempts only the independent no-extra-parameters phrase", async () => {
+  const markdown = [
+    "| sub_domain | description | params |",
+    "| --- | --- | --- |",
+    "| code.required | No additional parameters required, requires stock ticker. | none |",
+    "| code.region | No other fields are needed; must provide a region. | none |",
+    "| code.repo | No extra arguments needed but requires a repository URL. | none |",
+    "| code.docs | No additional parameters required. | none |",
+    "| code.qa | No extra input needed. | none |",
+    "| code.git | No other fields are required. | none |",
+  ].join("\n");
+  const routes = vi.fn();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (!url.includes("anysearch")) return jsonResponse({}, 429);
+      return mockMcp(init, (name, args) => {
+        if (name === "get_sub_domains")
+          return { content: [{ type: "text", text: markdown }] };
+        routes(name, args);
+        return { structuredContent: { results: [sample] } };
+      });
+    }),
+  );
+  expect(
+    (await createSearch()({ query: "router", mode: "tech" }, config)).results,
+  ).toEqual([sample]);
+  expect(routes).toHaveBeenCalledExactlyOnceWith("batch_search", {
+    queries: ["code.docs", "code.qa", "code.git"].map((sub_domain) => ({
+      query: "router",
+      max_results: 5,
+      domain: "code",
+      sub_domain,
+    })),
+  });
+});
