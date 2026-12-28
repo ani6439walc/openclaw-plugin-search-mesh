@@ -1416,3 +1416,81 @@ it("preserves backticks inside ordinary HTML prose", async () => {
     text: expect.stringContaining(text),
   });
 });
+
+const remoteHtmlAssets = "/* generated stylesheet */\n".repeat(12_000);
+
+it.each(extractors)(
+  "scores %s HTML prose beyond the structural prefix",
+  async (engine) => {
+    const content = `<!doctype html><html><head><title>Just a moment...</title><style>${remoteHtmlAssets}</style></head><body><article><h1>Field report</h1><p>${article}</p></article></body></html>`;
+    expect(remoteHtmlAssets.length).toBeGreaterThan(200 * 1024);
+    mockExtractor(engine, content, "Just a moment...");
+    expect(
+      await runFetch({ url, mode: "render", maxChars: content.length }, config),
+    ).toMatchObject({
+      status: "ok",
+      engine_used: engine,
+      text: expect.stringContaining(article.trim()),
+    });
+  },
+);
+
+it.each(extractors)(
+  "does not take %s structural challenge evidence beyond the prefix",
+  async (engine) => {
+    const content = `<html><head><title>Just a moment...</title><style>${remoteHtmlAssets}</style></head><body><div id="cf-chl-widget">Please wait.</div><script src="/cdn-cgi/challenge-platform/example.js"></script></body></html>`;
+    mockExtractor(engine, content, "Just a moment...");
+    expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+      status: "error",
+      reason: "unresolved_wall",
+      fallback_trace: expect.arrayContaining([
+        { engine, status: "unresolved_wall" },
+      ]),
+    });
+  },
+);
+
+const listedWalls = [
+  {
+    type: "authentication",
+    status: "auth_required",
+    reason: "login_wall_detected",
+    lines: [
+      "- Sign in to continue viewing this page.",
+      "* Your account uses single sign-on and requires cookies to remember your browser session.",
+      "+ Your credentials are managed by your organization through its identity provider.",
+      "1. Contact your administrator to request access with the corresponding account.",
+      "2) You can email the site owner to ask why the request was restricted.",
+    ],
+  },
+  {
+    type: "CAPTCHA",
+    status: "captcha_blocked",
+    reason: "captcha_detected",
+    lines: [
+      "1. Verify you are human.",
+      "2) Enable JavaScript and cookies to continue.",
+      "+ Cloudflare is reviewing the security of your connection before proceeding.",
+      "* This website uses a security service to protect itself from automated requests.",
+      "- The action you just performed triggered the security check for your browser session.",
+    ],
+  },
+] as const;
+
+it.each(
+  extractors.flatMap((engine) =>
+    listedWalls.map((wall) => ({ engine, ...wall })),
+  ),
+)(
+  "detects $type wall guidance formatted as a list by $engine",
+  async ({ engine, status, reason, lines }) => {
+    const content = lines.join("\n");
+    expect(content.length).toBeGreaterThan(200);
+    mockExtractor(engine, content);
+    expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+      status,
+      reason,
+      fallback_trace: expect.arrayContaining([{ engine, status: reason }]),
+    });
+  },
+);

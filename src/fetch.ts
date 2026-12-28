@@ -85,8 +85,8 @@ function actionPath(value: string | undefined): string {
   return `/${(value ?? "").trim().split(/[?#]/, 1)[0]}`;
 }
 
-function projectMarkup(body: string, markdown = false) {
-  const html = markdown ? body : body.slice(0, markupBudget);
+function projectMarkup(body: string, markdown = false, fullHtmlText = false) {
+  const html = markdown || fullHtmlText ? body : body.slice(0, markupBudget);
   const lower = html.replace(/[A-Z]/g, (char) => char.toLowerCase());
   let cursor = 0;
   let activeForm: Form | undefined;
@@ -205,7 +205,9 @@ function projectMarkup(body: string, markdown = false) {
       while (cursor < html.length && htmlWhitespace.includes(html[cursor]))
         cursor++;
       const keep =
-        inspectedAttributes.has(attribute) && !Object.hasOwn(attrs, attribute);
+        start < markupBudget &&
+        inspectedAttributes.has(attribute) &&
+        !Object.hasOwn(attrs, attribute);
       if (html[cursor] !== "=") {
         if (keep) attrs[attribute] = "";
         continue;
@@ -226,7 +228,7 @@ function projectMarkup(body: string, markdown = false) {
         )
           end++;
       }
-      if (keep)
+      if (keep && end <= markupBudget)
         attrs[attribute] =
           attribute === "id" || attribute === "form"
             ? exactIdentifier(html.slice(cursor, end))
@@ -437,6 +439,10 @@ function codeSpanLookahead(source: string) {
   };
 }
 
+function normalizeMarkdownListPrefixes(content: string): string {
+  return content.replace(/^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+/gm, "");
+}
+
 type PageAssessment =
   | { kind: "readable" | "unresolved_wall" }
   | { kind: "wall"; reason: "login_wall_detected" | "captcha_detected" };
@@ -455,8 +461,12 @@ function classifyPage(
     (accessDenied || redirected) &&
     (loginPath.test(url.pathname) || /^\/auth\/?$/.test(url.pathname));
   const htmlSyntax = html || /^\s*<(?:!doctype html|html\b)/i.test(body);
-  const page = projectMarkup(body, !htmlSyntax);
-  const content = page.text;
+  // Remote full HTML has no separate Readability view. Keep collecting prose
+  // within the response budget while structural evidence stays prefix-bound.
+  const page = projectMarkup(body, !htmlSyntax, htmlSyntax && !html);
+  const content = htmlSyntax
+    ? page.text
+    : normalizeMarkdownListPrefixes(page.text);
   const title = extractorTitle || page.title;
   const proseText = articleProse ?? content;
   const paragraphs = proseText
@@ -495,7 +505,7 @@ function classifyPage(
   const lines = evidence
     .split(/(?<=[.!?])\s+|\n+/)
     .map((line) =>
-      htmlSyntax ? line.trim() : line.trim().replace(/^#{1,6}\s+|^[-*]\s+/, ""),
+      htmlSyntax ? line.trim() : line.trim().replace(/^#{1,6}\s+/, ""),
     );
   const auth =
     lines.some((line) => authGate.test(line)) || authGate.test(title);
