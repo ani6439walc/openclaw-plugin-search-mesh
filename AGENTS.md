@@ -13,9 +13,9 @@ The package name is `openclaw-plugin-web-router`. Keep the plugin ID `web-router
 
 ## Routing and SDK contracts
 
-- AnySearch general search calls `search` directly. News also calls `search` directly with `domain: "general"` and `sub_domain: "general.realtime"`. Tech, academic, social, and images first discover subdomains. Cache only nonempty discoveries and omit routes with unsupported required parameters.
+- AnySearch general search calls `search` directly. News also calls `search` directly with `domain: "general"` and `sub_domain: "general.realtime"`. Tech, academic, social, and images first discover subdomains. Read the vendor Markdown `params` column as well as supported aliases. Cache only nonempty discoveries and omit routes with unsupported required parameters.
 - The native `web_search` adapter also supports `freshness: "year"`. The explicit tool publishes `day | week | month | any`.
-- The native `web_fetch` adapter uses the SDK Markdown-to-text helper for `extractMode: "text"` and throws a structured error message for failed fetches. Preserve structured failure objects on the explicit `web_router_fetch` tool.
+- The native `web_fetch` adapter uses the SDK Markdown-to-text helper before truncating `extractMode: "text"` output. Native errors carry a status and reason. Preserve structured failure objects and `next_action` on the explicit `web_router_fetch` tool. Check for wall-specific page signals alongside substantive article text, including for long responses and remote extraction.
 
 ## Verification
 

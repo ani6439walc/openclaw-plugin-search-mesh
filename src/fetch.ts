@@ -32,20 +32,94 @@ const loginWall =
 const spa = /__NEXT_DATA__|\bid=["'](?:root|app|__next)["']|enable javascript/i;
 const loginPath = /\/(?:login|log-in|signin|sign-in|auth|accounts)(?:\/|$)/i;
 
+const captchaHeading =
+  /^(?:verify (?:that )?you are (?:a )?human|checking your browser|just a moment|security check|attention required|human verification|captcha(?: challenge)?)(?:[.!…:]*$|\s*\|\s*cloudflare\b)/i;
+const loginHeading =
+  /^(?:please )?(?:sign[ -]?in|log[ -]?in|login|authentication required|access denied|(?:subscription|sign[ -]?in|log[ -]?in) required)(?: to (?:continue|access|read|view)(?:\b.*)?|[.!…:]*$)/i;
+const challengeShell =
+  /<(?:form|script|div)\b[^>]*(?:\b(?:id|class)=["'][^"']*\b(?:cf-chl[\w-]*|challenge-form|challenge-running)\b|\/cdn-cgi\/challenge-platform\/)/i;
+const passwordForm =
+  /<form\b[^>]*>[\s\S]*?<input\b[^>]*\btype\s*=\s*["']?password\b/i;
+const wallBoilerplate =
+  /\b(?:cookies?|privacy policy|terms of (?:service|use)|single sign-on|sso|credentials|your (?:account|browser|connection|identity|request)|browser (?:check|verification)|security (?:check|verification)|challenge|verify|verification|cloudflare|ray id|enable javascript|access denied|restricted access)\b/i;
+
 function detectBlock(
   body: string,
   status: number,
   url: URL,
   redirected: boolean,
-  readableLength: number,
+  article = { text: "", title: "" },
 ) {
   const accessDenied = status === 401 || status === 403;
   const authRoute =
     (accessDenied || redirected) && loginPath.test(url.pathname);
-  if (!accessDenied && !authRoute && readableLength >= 200) return;
-  if (captcha.test(body)) throw new Failure("captcha_detected");
-  if (authRoute || loginWall.test(body))
+  const paragraphs = article.text.split(/\n\s*\n/);
+  const opening = (article.text.split(/\r?\n/, 1)[0] ?? "")
+    .replace(/^#{1,6}\s+/, "")
+    .trim();
+  const headings = [article.title.trim(), opening.split(/(?<=[.!?])\s/, 1)[0]];
+  const substantial = paragraphs
+    .filter(
+      (part) =>
+        part.trim().length >= 70 &&
+        !/^[>#]/.test(part.trim()) &&
+        !wallBoilerplate.test(part) &&
+        !loginWall.test(part) &&
+        !captcha.test(part),
+    )
+    .reduce((length, part) => length + part.trim().length, 0);
+  const readable = substantial >= 200 && substantial >= article.text.length / 2;
+  const titledCaptcha = headings.some((heading) =>
+    captchaHeading.test(heading),
+  );
+  const titledLogin = headings.some((heading) => loginHeading.test(heading));
+  const challenge =
+    challengeShell.test(body) ||
+    /\b(?:cf-chl-[\w-]+|(?:cloudflare )?ray id\s*[:：]\s*[a-f\d]+|performance (?:and|&) security by cloudflare)\b/i.test(
+      article.text,
+    );
+  const genericChallenge = headings.some((heading) =>
+    /^(?:just a moment|attention required|security check)[.!…:]*$/i.test(
+      heading,
+    ),
+  );
+  const deniedHeading = headings.some((heading) =>
+    /^access denied[.!…:]*$/i.test(heading),
+  );
+  const form = passwordForm.test(body);
+  const startsWithChallenge =
+    /^(?:please )?(?:verify (?:that )?you are (?:a )?human|complete the (?:security check|captcha))\b/i.test(
+      opening,
+    );
+  const startsWithLogin =
+    /^(?:please )?(?:sign in|log in|subscribe) to (?:continue|read|view|access)\b/i.test(
+      opening,
+    );
+  const short = article.text.length < 200;
+  const captchaPage =
+    titledCaptcha && (!genericChallenge || challenge || !readable);
+  const authPage = titledLogin && (!deniedHeading || !readable);
+  const captchaSignal = captcha.test(body) || challenge || captchaPage;
+  const authSignal = loginWall.test(body) || form || authPage;
+  if (
+    captchaSignal &&
+    (accessDenied ||
+      captchaPage ||
+      short ||
+      (!readable && (challenge || startsWithChallenge)))
+  ) {
+    throw new Failure("captcha_detected");
+  }
+  if (
+    authRoute ||
+    (authSignal &&
+      (accessDenied ||
+        authPage ||
+        short ||
+        (!readable && (form || startsWithLogin))))
+  ) {
     throw new Failure("login_wall_detected");
+  }
 }
 
 function extractHtml(html: string) {
@@ -91,7 +165,7 @@ async function direct(url: URL, signal: AbortSignal): Promise<Page> {
     const body = await bodyText(response);
     const target = publicUrl(finalUrl);
     if (response.status !== 200) {
-      detectBlock(body, response.status, target, target.href !== url.href, 0);
+      detectBlock(body, response.status, target, target.href !== url.href);
       throw new Failure(`http_${response.status}`);
     }
     const html =
@@ -101,7 +175,7 @@ async function direct(url: URL, signal: AbortSignal): Promise<Page> {
     try {
       article = html ? extractHtml(body) : { text: body.trim(), title: "" };
     } catch {
-      detectBlock(body, response.status, target, target.href !== url.href, 0);
+      detectBlock(body, response.status, target, target.href !== url.href);
       throw new Failure("extraction_failed");
     }
     if (
@@ -115,7 +189,7 @@ async function direct(url: URL, signal: AbortSignal): Promise<Page> {
       response.status,
       target,
       target.href !== url.href,
-      article.text.length,
+      article,
     );
     if (article.text.length < 200)
       throw new Failure(spa.test(body) ? "spa_shell" : "insufficient_content");
@@ -220,13 +294,10 @@ async function firecrawl(
     signal,
   );
   const content = text(data.markdown);
-  detectBlock(
-    content,
-    pageStatus,
-    target,
-    target.href !== url.href,
-    content.length,
-  );
+  detectBlock(content, pageStatus, target, target.href !== url.href, {
+    text: content,
+    title: text(metadata.title),
+  });
   if (pageStatus >= 400) throw new Failure(`http_${pageStatus}`);
   if (response.success === false) throw new Failure("backend_error");
   return {
@@ -246,13 +317,7 @@ async function anysearch(
   const call = await openAnySearch(key, signal);
   const page = await anySearchExtract(call, url.href);
   const target = await remoteTarget(page.url, url, signal);
-  detectBlock(
-    page.text,
-    200,
-    target,
-    target.href !== url.href,
-    page.text.length,
-  );
+  detectBlock(page.text, 200, target, target.href !== url.href, page);
   if (apacheOrNginxStatus.test(page.text))
     throw new Failure(page.text.includes("404") ? "http_404" : "http_410");
   return { text: page.text, title: page.title, url: target.href, status: 200 };
@@ -271,6 +336,7 @@ export async function runFetch(
   args: Record<string, unknown>,
   settings: Settings,
   parent?: AbortSignal,
+  transformText?: (markdown: string) => string,
 ) {
   parent?.throwIfAborted();
   const mode = choice(args.mode, fetchModes, "auto");
@@ -332,7 +398,9 @@ export async function runFetch(
     const signal = deadline(tier.timeout, chain);
     try {
       const page = await abortable(signal, () => tier.execute(signal));
-      if (!page.text) throw new Failure("empty_content");
+      // The response reader bounds the input. Transform before applying the output budget.
+      const output = transformText ? transformText(page.text) : page.text;
+      if (!output) throw new Failure("empty_content");
       fallback_trace.push({ engine, status: "ok" });
       return {
         status: "ok",
@@ -341,8 +409,8 @@ export async function runFetch(
         finalUrl: page.url,
         http_status: page.status,
         title: page.title.slice(0, 512),
-        text: page.text.slice(0, maxChars),
-        truncated: page.text.length > maxChars,
+        text: output.slice(0, maxChars),
+        truncated: output.length > maxChars,
         fallback_trace,
       };
     } catch (error) {

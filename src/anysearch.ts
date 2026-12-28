@@ -205,22 +205,22 @@ function discover(result: ToolResult, domain: string): Subdomain[] {
       required: requiredParams(section),
     }));
   const tableEntries = markdownTables(markdown).map((row) => {
-    const required =
-      row.requiredparameters ?? row.requiredparams ?? row.required;
-    const parameters = (required ?? row.parameters ?? "")
-      .split(/,|<br\s*\/?>/i)
-      .map((value) => value.trim());
-    return {
-      name: row.subdomain ?? row.subdomainname ?? "",
-      required: parameters.flatMap((value) => {
-        if (!value || /^(?:none|n\/a|[-–—]+)$/i.test(value)) return [];
-        const markedRequired = /\(required\)|:\s*required\b/i.test(value);
-        // Unknown required fields still make the route ineligible.
-        return required !== undefined || markedRequired
-          ? [value.match(/^[\w-]+/)?.[0] ?? value]
-          : [];
+    const required = [
+      row.requiredparameters ?? row.requiredparams ?? row.required,
+      row.params ?? row.parameters,
+    ].flatMap((field) =>
+      (field ?? "").split(/[,;](?![^()]*\))|<br\s*\/?>/i).flatMap((value) => {
+        const parameter = value.trim();
+        if (!parameter || /^(?:none|n\/a|[-–—]+)$/i.test(parameter)) return [];
+        if (
+          /\([^)]*\boptional\b[^)]*\)|:\s*optional\b|^[\w-]+\?/i.test(parameter)
+        )
+          return [];
+        // Unqualified parameters are required. An unknown declaration stays ineligible.
+        return [parameter.match(/^[\w-]+/)?.[0] ?? parameter];
       }),
-    };
+    );
+    return { name: row.subdomain ?? row.subdomainname ?? "", required };
   });
   const found = new Map<string, Set<string>>();
   for (const { name, required } of [...headingEntries, ...tableEntries]) {
@@ -366,22 +366,23 @@ export function createAnySearch() {
       );
       const queries = selected
         .flatMap((entry) => {
-          // Only send values whose meaning is established by the vendor's contract.
-          if (
-            entry.required.some(
-              (param) => entry.name !== "resource.image" || param !== "type",
-            )
-          ) {
+          const supported: Record<string, string | number> = {
+            query,
+            limit: count,
+            count,
+            ...(entry.name === "resource.image" ? { type: "discover" } : {}),
+          };
+          if (entry.required.some((param) => !Object.hasOwn(supported, param)))
             return [];
-          }
+          const params = Object.fromEntries(
+            entry.required.map((param) => [param, supported[param]]),
+          );
           return [
             {
               ...generic,
               domain,
               sub_domain: entry.name,
-              ...(entry.required.length
-                ? { sub_domain_params: { type: "discover" } }
-                : {}),
+              ...(entry.required.length ? { sub_domain_params: params } : {}),
             },
           ];
         })

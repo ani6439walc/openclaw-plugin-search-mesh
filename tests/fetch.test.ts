@@ -354,3 +354,82 @@ it.each(["firecrawl", "anysearch"] as const)(
     });
   },
 );
+
+const wallCases = [
+  {
+    status: "auth_required",
+    reason: "login_wall_detected",
+    heading: "Sign in to continue",
+    controls:
+      "<form><input type='password' name='password'><button>Sign in</button></form>",
+    boilerplate:
+      "Your account uses single sign-on and requires cookies to remember your browser session. Your credentials are managed by your organization. ".repeat(
+        5,
+      ),
+  },
+  {
+    status: "captcha_blocked",
+    reason: "captcha_detected",
+    heading: "Verify you are human",
+    controls: "<div id='cf-chl-widget'>Checking your browser.</div>",
+    boilerplate:
+      "Cloudflare is reviewing the security of your connection before proceeding. Enable JavaScript and cookies so your browser can complete this verification. ".repeat(
+        5,
+      ),
+  },
+] as const;
+
+it.each(wallCases)(
+  "stops on a long direct HTTP 200 $status page",
+  async ({ status, reason, heading, controls, boilerplate }) => {
+    direct(
+      `<html><head><title>${heading}</title></head><body><main><h1>${heading}</h1><p>${boilerplate}</p>${controls}</main></body></html>`,
+    );
+    const cloud = vi.fn();
+    vi.stubGlobal("fetch", cloud);
+    expect(await runFetch({ url }, config)).toMatchObject({
+      status,
+      reason,
+      fallback_trace: [{ engine: "direct", status: reason }],
+    });
+    expect(cloud).not.toHaveBeenCalled();
+  },
+);
+
+it.each(
+  (["firecrawl", "anysearch"] as const).flatMap((engine) =>
+    wallCases.map((wall) => ({ engine, ...wall })),
+  ),
+)(
+  "stops on a long HTTP 200 $status page from $engine",
+  async ({ engine, status, reason, heading, boilerplate }) => {
+    const content =
+      engine === "firecrawl"
+        ? `# ${heading}\n\n${boilerplate}`
+        : `${heading}. ${boilerplate}`;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (endpoint: string, init?: RequestInit) => {
+        if (endpoint.includes("firecrawl")) {
+          return engine === "firecrawl"
+            ? jsonResponse({ data: { markdown: content } })
+            : jsonResponse({}, 503);
+        }
+        return mockMcp(init, () => ({ structuredContent: { content, url } }));
+      }),
+    );
+    const output = await runFetch({ url, mode: "render" }, config);
+    expect(output).toMatchObject({ status, reason });
+    expect(output.fallback_trace.at(-1)).toEqual({ engine, status: reason });
+  },
+);
+
+it("keeps an article with a separate login form and challenge widget in the footer", async () => {
+  const footer =
+    "<footer><form><input type='password'><button>Sign in to continue</button></form><div id='cf-chl-widget'>Verify you are human</div></footer>";
+  direct(html.replace("</body>", footer + "</body>"));
+  expect(await runFetch({ url }, keyless)).toMatchObject({
+    status: "ok",
+    engine_used: "direct",
+  });
+});

@@ -306,3 +306,46 @@ it("rediscovers immediately after an empty result and uses generic search if req
     ["search", { query: "second", max_results: 5 }],
   ]);
 });
+
+it("uses the vendor params column and batches only routes with satisfiable parameters", async () => {
+  const markdown = [
+    "| sub_domain | description | params |",
+    "| --- | --- | --- |",
+    "| code.symbol | Look up a symbol | symbol |",
+    "| code.author | Find an author | author (required), date (optional) |",
+    "| code.quote | Quote | ticker |",
+    "| code.date | Exact date | date: required |",
+    "| code.docs | Search docs | query, limit, language (optional) |",
+    "| code.qa | Search questions | None |",
+    "| code.git | Search repositories | count, path (string, optional) |",
+  ].join("\n");
+  const searchRequest = vi.fn();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (!url.includes("anysearch")) return jsonResponse({}, 429);
+      return mockMcp(init, (name, args) => {
+        if (name === "get_sub_domains")
+          return { content: [{ type: "text", text: markdown }] };
+        searchRequest(name, args);
+        return { structuredContent: { results: [sample] } };
+      });
+    }),
+  );
+  expect(
+    (await createSearch()({ query: "router", mode: "tech", count: 2 }, config))
+      .results,
+  ).toEqual([sample]);
+  const base = { query: "router", domain: "code", max_results: 2 };
+  expect(searchRequest).toHaveBeenCalledExactlyOnceWith("batch_search", {
+    queries: [
+      {
+        ...base,
+        sub_domain: "code.docs",
+        sub_domain_params: { query: "router", limit: 2 },
+      },
+      { ...base, sub_domain: "code.qa" },
+      { ...base, sub_domain: "code.git", sub_domain_params: { count: 2 } },
+    ],
+  });
+});

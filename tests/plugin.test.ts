@@ -198,7 +198,7 @@ it.each([
   ["Verify you are human.", "captcha_blocked", "captcha_detected"],
   ["", "error", "ssrf_blocked"],
 ])(
-  "throws a structured native fetch failure for %s and retains the explicit response",
+  "throws a reason-only native fetch error for %s and preserves explicit guidance",
   async (markdown, status, reason) => {
     const { fetch, explicitFetch } = registerTools();
     vi.stubGlobal(
@@ -210,8 +210,10 @@ it.each([
       : { url: "http://127.0.0.1", mode: "render" };
     const explicit = await explicitFetch.execute("test", args);
     expect(explicit.details).toMatchObject({ status, reason });
+    if (markdown)
+      expect(explicit.details.next_action).toEqual(expect.any(String));
     await expect(fetch.execute(args)).rejects.toThrow(
-      JSON.stringify(explicit.details),
+      new Error(`web-router fetch failed: ${status} (${reason})`),
     );
   },
 );
@@ -231,4 +233,28 @@ it("returns plain text from the native fetch provider when requested", async () 
   expect(
     await fetch.execute({ ...args, extractMode: "markdown" }),
   ).toMatchObject({ status: 200, text: markdown });
+});
+
+it("uses the full native text budget after converting link-heavy Markdown", async () => {
+  const { fetch } = registerTools();
+  const words = ["First", "Second", "Third", "Fourth"];
+  const markdown = words
+    .map((word) => `[${word}](https://example.com/${"a".repeat(500)})`)
+    .join(" ");
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => jsonResponse({ data: { markdown } })),
+  );
+  const args = { url: publicUrl, mode: "render", extractMode: "text" };
+  const visible = words.join(" ");
+  expect(await fetch.execute({ ...args, maxChars: 20 })).toMatchObject({
+    text: visible.slice(0, 20),
+    truncated: true,
+  });
+  expect(
+    await fetch.execute({ ...args, maxChars: visible.length }),
+  ).toMatchObject({
+    text: visible,
+    truncated: false,
+  });
 });

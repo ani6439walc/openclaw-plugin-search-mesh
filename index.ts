@@ -147,19 +147,18 @@ export default definePluginEntry({
               args,
               settings(config ?? api.config),
               context?.signal,
+              args.extractMode === "text" ? markdownToText : undefined,
             );
             if ("http_status" in output) {
               return {
                 ...output,
                 status: output.http_status,
                 extractor: output.engine_used,
-                text:
-                  args.extractMode === "text"
-                    ? markdownToText(output.text)
-                    : output.text,
               };
             }
-            throw new Error(JSON.stringify(output));
+            throw new Error(
+              `web-router fetch failed: ${output.status} (${output.reason})`,
+            );
           },
         }),
       });
