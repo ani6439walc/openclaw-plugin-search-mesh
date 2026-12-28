@@ -1322,3 +1322,97 @@ it.each(extractors)(
     });
   },
 );
+
+const separatedScriptExamples = [
+  {
+    syntax: "fenced",
+    first: '```html\n<script type="application/json">\n```',
+    second: "~~~html\n</script>\n~~~",
+  },
+  {
+    syntax: "inline",
+    first: 'First, the example uses ``<script type="application/json">``.',
+    second: "Later, the example shows ``</script>``.",
+  },
+  {
+    syntax: "multiline inline",
+    first: 'First, the example uses ``\n<script type="application/json">\n``.',
+    second: "Later, the example shows ``\n</script>\n``.",
+  },
+] as const;
+
+it.each(
+  extractors.flatMap((engine) =>
+    separatedScriptExamples.map((example) => ({ engine, ...example })),
+  ),
+)(
+  "keeps $engine prose between two $syntax script-tag examples",
+  async ({ engine, first, second }) => {
+    const content = `${first}\n\n${article.trim()}\n\n${second}`;
+    mockExtractor(engine, content, "Just a moment...");
+    expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+      status: "ok",
+      engine_used: engine,
+      text: content,
+    });
+  },
+);
+
+it.each(extractors)(
+  "honors the inert HTML region before a Markdown fence in %s output",
+  async (engine) => {
+    const content = [
+      '<script type="application/json">',
+      "```html",
+      '<div id="cf-chl-widget">Verify you are human</div>',
+      "</script>",
+      "",
+      article.trim(),
+    ].join("\n");
+    mockExtractor(engine, content, "Just a moment...");
+    expect(await runFetch({ url, mode: "render" }, config)).toMatchObject({
+      status: "ok",
+      engine_used: engine,
+      text: content,
+    });
+  },
+);
+
+it("counts indented HTML article prose beside a weak challenge heading", async () => {
+  const paragraphs = article.trim().split(/(?<=\.)\s+/);
+  direct(
+    [
+      "<html>",
+      "  <head><title>Just a moment...</title></head>",
+      "  <body>",
+      "    <main>",
+      "      <article>",
+      ...paragraphs.flatMap((paragraph) => [
+        "        <p>",
+        `          ${paragraph}`,
+        "        </p>",
+      ]),
+      "      </article>",
+      "    </main>",
+      "  </body>",
+      "</html>",
+    ].join("\n"),
+  );
+  expect(await runFetch({ url, mode: "fast" }, keyless)).toMatchObject({
+    status: "ok",
+    engine_used: "direct",
+    text: expect.stringContaining(paragraphs[0]),
+  });
+});
+
+it("preserves backticks inside ordinary HTML prose", async () => {
+  const text = `\`\`\`${article.trim()}\`\`\`.`;
+  direct(
+    `<html><head><title>Just a moment...</title></head><body><article><p>${text}</p></article></body></html>`,
+  );
+  expect(await runFetch({ url, mode: "fast" }, keyless)).toMatchObject({
+    status: "ok",
+    engine_used: "direct",
+    text: expect.stringContaining(text),
+  });
+});
