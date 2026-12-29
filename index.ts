@@ -12,7 +12,7 @@ const id = "search-mesh";
 const searchDescription =
   "Search the web with freshness, date-range, domain, country, and language filters across fallback backends.";
 const fetchDescription =
-  "Extract a public web page via remote fallback (render by default; supports auto, fast, or render). Returns login or CAPTCHA guidance when blocked.";
+  "Extract a public web page in auto, fast, or render mode. Returns login or CAPTCHA guidance when blocked.";
 
 const providerSearchParameters = Type.Object(
   {
@@ -55,7 +55,7 @@ const providerFetchParameters = Type.Object(
     mode: Type.Optional(
       Type.Union(
         fetchModes.map((mode) => Type.Literal(mode)),
-        { default: "render" },
+        { default: "auto" },
       ),
     ),
     maxChars: Type.Optional(Type.Integer({ minimum: 1, default: 20_000 })),
@@ -155,7 +155,7 @@ export default definePluginEntry({
         parameters: providerFetchParameters,
         execute: async (args, context) => {
           const output = await runFetch(
-            { ...args, mode: args.mode ?? "render" },
+            args,
             settings(config ?? api.config),
             context?.signal,
             args.extractMode === "text" ? markdownToText : undefined,

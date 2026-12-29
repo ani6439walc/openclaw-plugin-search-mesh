@@ -42,7 +42,7 @@ it("registers credential-optional SDK providers without explicit tools", () => {
   const fetchTool = api.registerWebFetchProvider.mock.calls[0][0].createTool(
     {},
   );
-  expect(fetchTool.parameters.properties.mode.default).toBe("render");
+  expect(fetchTool.parameters.properties.mode.default).toBe("auto");
 });
 
 it.each(["discovery", "tool-discovery", "full"] as const)(
@@ -410,25 +410,27 @@ it("falls back to results shape when Gemini fails", async () => {
 
 const publicUrl = "https://93.184.215.14/article";
 
-it("defaults web_fetch provider to render mode (skipping direct HTTP)", async () => {
+it("retains auto mode by default in web_fetch provider so definitive origin statuses do not fall through to remote tiers", async () => {
   const { fetch } = registerProviders();
-  const calls: string[] = [];
+  const seenUrls: string[] = [];
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: string | URL) => {
-      calls.push(String(input));
-      return jsonResponse({
-        data: { markdown: "Extracted via Firecrawl render fallback." },
-      });
+      const target = String(input);
+      seenUrls.push(target);
+      if (target === publicUrl) {
+        return new Response(
+          '<html><body><form action="/signin"><input type="password"></form></body></html>',
+          { status: 403, headers: { "content-type": "text/html" } },
+        );
+      }
+      return jsonResponse({ data: { markdown: "Should not reach remote" } });
     }),
   );
-  const out = await fetch.execute({ url: publicUrl });
-  expect(out).toMatchObject({
-    status: 200,
-    extractor: "firecrawl",
-    fallback_trace: [{ engine: "firecrawl", status: "ok" }],
-  });
-  expect(calls).toEqual(["https://api.firecrawl.dev/v2/scrape"]);
+  await expect(fetch.execute({ url: publicUrl })).rejects.toThrow(
+    "search-mesh fetch failed: auth_required (login_wall_detected) — Retry with the browser tool (profile=openclaw) using the user's logged-in session.",
+  );
+  expect(seenUrls).toEqual([publicUrl]);
 });
 
 it.each([
@@ -453,7 +455,9 @@ it.each([
       "fetch",
       vi.fn(async () => jsonResponse({ data: { markdown } })),
     );
-    const args = markdown ? { url: publicUrl } : { url: "http://127.0.0.1" };
+    const args = markdown
+      ? { url: publicUrl, mode: "render" }
+      : { url: "http://127.0.0.1", mode: "render" };
     const expected = nextAction
       ? `search-mesh fetch failed: ${status} (${reason}) — ${nextAction}`
       : `search-mesh fetch failed: ${status} (${reason})`;
