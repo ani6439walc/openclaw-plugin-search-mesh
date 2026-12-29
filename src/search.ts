@@ -44,6 +44,8 @@ type Search = {
   domainFilter?: string[];
   dateAfter?: string;
   dateBefore?: string;
+  country?: string;
+  language?: string;
 };
 type Result = {
   title: string;
@@ -51,18 +53,75 @@ type Result = {
   snippet: string;
   published_at?: string;
 };
-type SearchOutput = {
+export type SearchOutput = {
   engine_used: string | null;
   fallback_trace: Trace;
+  ignored_params: string[];
   results: Result[];
   summary?: string;
 };
 
 const MAX_DOMAIN_FILTERS = 20;
+const MAX_RAW_URL_LENGTH = 4_096;
+const MAX_URL_LENGTH = 2_048;
+export const MAX_ANSWER_OUTPUT_BUDGET = 20_000;
 const DOMAIN_PATTERN =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 const IPV4_PATTERN = /^\d+(?:\.\d+){3}$/;
 const ISO_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+const COUNTRY_PATTERN = /^[a-z]{2}$/i;
+const LANGUAGE_PATTERN =
+  /^([a-z]{2,3})(?:[-_]([a-z]{4}))?(?:[-_]([a-z]{2}|\d{3}))?$/i;
+const KNOWN_SEARCH_ARGS = new Set([
+  "query",
+  "mode",
+  "count",
+  "freshness",
+  "domain_filter",
+  "date_after",
+  "date_before",
+  "country",
+  "language",
+  "search_lang",
+]);
+const KNOWN_IGNORED_SEARCH_ARGS = new Set([
+  "ui_lang",
+  "max_tokens",
+  "max_tokens_per_page",
+]);
+
+function normalizeCountry(value: unknown): string | undefined {
+  const raw = text(value);
+  if (!raw || !COUNTRY_PATTERN.test(raw)) return undefined;
+  return raw.toUpperCase();
+}
+
+function normalizeLanguage(value: unknown): string | undefined {
+  const raw = text(value);
+  if (!raw) return undefined;
+  const match = LANGUAGE_PATTERN.exec(raw);
+  if (!match) return undefined;
+  const lang = match[1].toLowerCase();
+  const script = match[2]
+    ? match[2][0].toUpperCase() + match[2].slice(1).toLowerCase()
+    : undefined;
+  const region = match[3] ? match[3].toUpperCase() : undefined;
+  return [lang, script, region].filter(Boolean).join("-");
+}
+
+function toSearxngLanguage(language: string): string {
+  const parts = language.split("-");
+  const primary = parts[0].toLowerCase();
+  const region = parts.find(
+    (part, index) => index > 0 && /^[A-Z]{2}$/.test(part),
+  );
+  return region ? `${primary}-${region}` : primary;
+}
+
+function toFirecrawlLanguage(language: string): string | undefined {
+  const primary = language.split("-")[0]?.toLowerCase() ?? "";
+  return /^[a-z]{2}$/.test(primary) ? primary : undefined;
+}
 
 const ORIGIN_PATTERN = /^https?:\/\/([^/?#:@]+)\/*$/i;
 
@@ -219,8 +278,17 @@ const guidance: Record<Exclude<Mode, "images">, string> = {
 async function gemini(settings: Settings, search: Search, signal: AbortSignal) {
   const key = await settings.key("geminiApiKey");
   signal.throwIfAborted();
-  const { query, freshness, mode, count, domainFilter, dateAfter, dateBefore } =
-    search;
+  const {
+    query,
+    freshness,
+    mode,
+    count,
+    domainFilter,
+    dateAfter,
+    dateBefore,
+    country,
+    language,
+  } = search;
   const time =
     dateAfter && dateBefore
       ? `Only include results published between ${dateAfter} and ${dateBefore}.`
@@ -234,7 +302,13 @@ async function gemini(settings: Settings, search: Search, signal: AbortSignal) {
   const domainHint = domainFilter?.length
     ? ` Restrict results to these domains: ${domainFilter.join(", ")}.`
     : "";
-  const prompt = `Use Google Search to answer with a concise grounded summary and up to ${count} sources. ${guidance[mode as keyof typeof guidance]} ${time}${domainHint}\nSearch query: ${query}`;
+  const countryHint = country
+    ? ` Prefer sources and results relevant to country ${country}.`
+    : "";
+  const languageHint = language
+    ? ` Prefer sources and answer in language ${language}.`
+    : "";
+  const prompt = `Use Google Search to answer with a concise grounded summary and up to ${count} sources. ${guidance[mode as keyof typeof guidance]} ${time}${domainHint}${countryHint}${languageHint}\nSearch query: ${query}`;
   const googleSearchTool: Record<string, unknown> = {};
   if (dateAfter || dateBefore) {
     const startTime = dateAfter
@@ -294,8 +368,17 @@ async function firecrawl(
 ) {
   const key = await settings.key("firecrawlApiKey");
   signal.throwIfAborted();
-  const { query, count, mode, freshness, domainFilter, dateAfter, dateBefore } =
-    search;
+  const {
+    query,
+    count,
+    mode,
+    freshness,
+    domainFilter,
+    dateAfter,
+    dateBefore,
+    country,
+    language,
+  } = search;
   const categories =
     mode === "tech"
       ? ["developer"]
@@ -320,6 +403,7 @@ async function firecrawl(
   const site = buildSiteClause(domainFilter);
   const searchQuery = site ? `${query} ${site}` : query;
   const source = mode === "news" || mode === "images" ? mode : "web";
+  const lang = language ? toFirecrawlLanguage(language) : undefined;
   const response = await json(
     await post(
       "https://api.firecrawl.dev/v2/search",
@@ -329,6 +413,8 @@ async function firecrawl(
         sources: [source],
         categories,
         tbs,
+        ...(country ? { country } : {}),
+        ...(lang ? { lang } : {}),
       },
       signal,
       bearer(key),
@@ -371,14 +457,20 @@ async function searxng(
   if (search.freshness !== "any")
     url.searchParams.set("time_range", search.freshness);
   else url.searchParams.delete("time_range");
+  if (search.language)
+    url.searchParams.set("language", toSearxngLanguage(search.language));
   const response = await json(await request(url, { signal }));
   return { results: rows(response.results) };
 }
 
-function normalize(input: unknown[], search: Search): Result[] {
+function normalize(
+  input: unknown[],
+  search: Search,
+): { results: Result[]; droppedAny: boolean } {
   const { count, mode, domainFilter, dateAfter, dateBefore } = search;
   const result: Result[] = [];
   const seen = new Set<string>();
+  let droppedAny = false;
   for (const item of input) {
     const row = record(item);
     const url = httpUrl(
@@ -386,11 +478,23 @@ function normalize(input: unknown[], search: Search): Result[] {
         ? (row.imageUrl ?? row.image_url ?? row.img_src ?? row.url ?? row.link)
         : (row.url ?? row.link),
     );
-    if (!url || url.href.length > 4096) continue;
+    if (!url || url.href.length > MAX_RAW_URL_LENGTH) {
+      droppedAny = true;
+      continue;
+    }
+    url.hash = "";
+    for (const name of Array.from(url.searchParams.keys())) {
+      if (/^(utm_.*|fbclid|gclid)$/i.test(name)) url.searchParams.delete(name);
+    }
+    if (url.href.length > MAX_URL_LENGTH) {
+      droppedAny = true;
+      continue;
+    }
     if (
       domainFilter?.length &&
       !hostMatchesDomainFilter(url.hostname, domainFilter)
     ) {
+      droppedAny = true;
       continue;
     }
     const published = text(
@@ -399,19 +503,22 @@ function normalize(input: unknown[], search: Search): Result[] {
     if ((dateAfter || dateBefore) && published) {
       const publishedDate = extractPublishedIsoDate(published);
       if (publishedDate) {
-        if (dateAfter && publishedDate < dateAfter) continue;
-        if (dateBefore && publishedDate > dateBefore) continue;
+        if (dateAfter && publishedDate < dateAfter) {
+          droppedAny = true;
+          continue;
+        }
+        if (dateBefore && publishedDate > dateBefore) {
+          droppedAny = true;
+          continue;
+        }
       }
-    }
-    url.hash = "";
-    for (const name of Array.from(url.searchParams.keys())) {
-      if (/^(utm_.*|fbclid|gclid)$/i.test(name)) url.searchParams.delete(name);
     }
     const canonical = new URL(url);
     canonical.searchParams.sort();
     canonical.pathname = canonical.pathname.replace(/\/+$/, "") || "/";
     if (seen.has(canonical.href)) continue;
     seen.add(canonical.href);
+    if (result.length === count) continue;
     const title = (text(row.title) || url.hostname).slice(0, 512);
     const snippet = text(row.snippet ?? row.description ?? row.content).slice(
       0,
@@ -425,9 +532,31 @@ function normalize(input: unknown[], search: Search): Result[] {
         ? { published_at: published }
         : {}),
     });
-    if (result.length === count) break;
   }
-  return result;
+  return { results: result, droppedAny };
+}
+
+function engineIgnoredParams(
+  engine: string | null,
+  search: Search,
+  languageSourceKey: "language" | "search_lang",
+): string[] {
+  const ignored: string[] = [];
+  if (engine === "anysearch") {
+    if (search.country) ignored.push("country");
+    if (search.language) ignored.push(languageSourceKey);
+  } else if (engine === "searxng") {
+    if (search.country) ignored.push("country");
+  } else if (engine === "firecrawl") {
+    if (search.language && !toFirecrawlLanguage(search.language)) {
+      ignored.push(languageSourceKey);
+    }
+  }
+  return ignored;
+}
+
+function mergeIgnored(base: string[], extra: string[]): string[] {
+  return Array.from(new Set([...base, ...extra])).sort();
 }
 
 export function createSearch() {
@@ -448,17 +577,71 @@ export function createSearch() {
     const query = text(args.query);
     if (!query) throw new Failure("missing_query");
     const mode = choice(args.mode, searchModes, "general");
-    const freshness = choice(args.freshness, freshnessOptions, "any");
+    const rawFreshness = choice(args.freshness, freshnessOptions, "any");
     const count = positiveInt(args.count, 5, 10);
     const domainFilter = parseDomainFilter(args.domain_filter);
     const dateAfter = parseIsoDate(args.date_after);
     const dateBefore = parseIsoDate(args.date_before);
-    if (freshness !== "any" && (dateAfter || dateBefore)) {
-      throw new Failure("conflicting_time_filters");
-    }
     if (dateAfter && dateBefore && dateAfter > dateBefore) {
       throw new Failure("invalid_date_range");
     }
+
+    const baseIgnored: string[] = [];
+    let unknownCount = 0;
+    for (const [key, value] of Object.entries(args)) {
+      if (value === undefined || KNOWN_SEARCH_ARGS.has(key)) continue;
+      if (KNOWN_IGNORED_SEARCH_ARGS.has(key)) {
+        baseIgnored.push(key);
+      } else {
+        unknownCount++;
+      }
+    }
+    if (unknownCount > 0) {
+      baseIgnored.push(`unknown:${unknownCount}`);
+    }
+
+    let freshness: Freshness = rawFreshness;
+    if (rawFreshness !== "any" && (dateAfter || dateBefore)) {
+      freshness = "any";
+      baseIgnored.push("freshness");
+    }
+
+    let country: string | undefined;
+    if (args.country !== undefined) {
+      country = normalizeCountry(args.country);
+      if (!country) baseIgnored.push("country");
+    }
+
+    let language: string | undefined;
+    let languageSourceKey: "language" | "search_lang" = "language";
+    if (args.language !== undefined) {
+      const parsedLanguage = normalizeLanguage(args.language);
+      if (parsedLanguage) {
+        language = parsedLanguage;
+        languageSourceKey = "language";
+        if (args.search_lang !== undefined) baseIgnored.push("search_lang");
+      } else {
+        baseIgnored.push("language");
+        if (args.search_lang !== undefined) {
+          const fallbackLanguage = normalizeLanguage(args.search_lang);
+          if (fallbackLanguage) {
+            language = fallbackLanguage;
+            languageSourceKey = "search_lang";
+          } else {
+            baseIgnored.push("search_lang");
+          }
+        }
+      }
+    } else if (args.search_lang !== undefined) {
+      const parsedSearchLang = normalizeLanguage(args.search_lang);
+      if (parsedSearchLang) {
+        language = parsedSearchLang;
+        languageSourceKey = "search_lang";
+      } else {
+        baseIgnored.push("search_lang");
+      }
+    }
+
     const search: Search = {
       query,
       count,
@@ -467,13 +650,20 @@ export function createSearch() {
       ...(domainFilter ? { domainFilter } : {}),
       ...(dateAfter ? { dateAfter } : {}),
       ...(dateBefore ? { dateBefore } : {}),
+      ...(country ? { country } : {}),
+      ...(language ? { language } : {}),
     };
     const key = JSON.stringify(search);
     const cached = cache.get(key);
     cache.delete(key);
     if (cached && cached.until > Date.now()) {
       cache.set(key, cached);
-      return structuredClone(cached.output);
+      const cloned = structuredClone(cached.output);
+      cloned.ignored_params = mergeIgnored(
+        baseIgnored,
+        engineIgnoredParams(cloned.engine_used, search, languageSourceKey),
+      );
+      return cloned;
     }
 
     const chain = deadline(30_000, parent);
@@ -507,19 +697,33 @@ export function createSearch() {
       const signal = deadline(limits[engine], chain);
       try {
         const payload = await abortable(signal, () => engines[engine](signal));
-        const results = normalize(payload.results, search);
+        const { results, droppedAny } = normalize(payload.results, search);
         if (!results.length) throw new Failure("empty_results");
         fallback_trace.push({ engine, status: "ok" });
-        const summary = "summary" in payload ? text(payload.summary) : "";
-        const output = {
+        const rawSummary = "summary" in payload ? text(payload.summary) : "";
+        const citationUrlChars = results.reduce(
+          (total, row) => total + row.url.length,
+          0,
+        );
+        const canKeepSummary =
+          engine === "gemini" &&
+          !droppedAny &&
+          citationUrlChars + rawSummary.length < MAX_ANSWER_OUTPUT_BUDGET;
+        const summary = canKeepSummary ? rawSummary : "";
+        const ignored_params = mergeIgnored(
+          baseIgnored,
+          engineIgnoredParams(engine, search, languageSourceKey),
+        );
+        const output: SearchOutput = {
           engine_used: engine,
           fallback_trace,
+          ignored_params,
           results,
           ...(summary ? { summary } : {}),
         };
         cache.set(key, {
           until: Date.now() + 900_000,
-          output: structuredClone(output),
+          output: structuredClone({ ...output, ignored_params: [] }),
         });
         if (cache.size > 256) cache.delete(cache.keys().next().value!);
         return output;
@@ -528,6 +732,11 @@ export function createSearch() {
         fallback_trace.push({ engine, status: reason(error, signal) });
       }
     }
-    return { engine_used: null, fallback_trace, results: [] };
+    return {
+      engine_used: null,
+      fallback_trace,
+      ignored_params: mergeIgnored(baseIgnored, []),
+      results: [],
+    };
   };
 }

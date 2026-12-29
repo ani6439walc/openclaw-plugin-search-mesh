@@ -35,6 +35,14 @@ it("registers credential-optional SDK providers without explicit tools", () => {
   expect(searchTool.parameters.properties.domain_filter).toBeDefined();
   expect(searchTool.parameters.properties.date_after).toBeDefined();
   expect(searchTool.parameters.properties.date_before).toBeDefined();
+  expect(searchTool.parameters.properties.country).toBeDefined();
+  expect(searchTool.parameters.properties.language).toBeDefined();
+  expect(searchTool.parameters.properties.search_lang).toBeDefined();
+  expect(searchTool.parameters.additionalProperties).toBe(true);
+  const fetchTool = api.registerWebFetchProvider.mock.calls[0][0].createTool(
+    {},
+  );
+  expect(fetchTool.parameters.properties.mode.default).toBe("auto");
 });
 
 it.each(["discovery", "tool-discovery", "full"] as const)(
@@ -124,6 +132,7 @@ it("the actual SDK guard checks redirected hosts before issuing the next request
 });
 
 function registerProviders() {
+  const debug = vi.fn();
   const api = {
     config: {
       plugins: {
@@ -138,12 +147,14 @@ function registerProviders() {
         },
       },
     },
+    logger: { debug },
     registerTool: vi.fn(),
     registerWebFetchProvider: vi.fn(),
     registerWebSearchProvider: vi.fn(),
   };
   entry.register(api as unknown as OpenClawPluginApi);
   return {
+    debug,
     search: api.registerWebSearchProvider.mock.calls[0][0].createTool({}),
     fetch: api.registerWebFetchProvider.mock.calls[0][0].createTool({}),
   };
@@ -238,15 +249,269 @@ it("forwards domain_filter and date_after/date_before through the search provide
   ]);
 });
 
+it("returns OpenClaw answer shape ({ content, citations }) without results when Gemini yields a grounded summary", async () => {
+  const { search, debug } = registerProviders();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      jsonResponse({
+        candidates: [
+          {
+            content: { parts: [{ text: "Gemini grounded summary." }] },
+            groundingMetadata: {
+              groundingChunks: [
+                { web: { title: sample.title, uri: sample.url } },
+              ],
+            },
+          },
+        ],
+      }),
+    ),
+  );
+  const clean = await search.execute({ query: "answer-clean" });
+  expect(clean).toEqual({
+    engine_used: "gemini",
+    fallback_trace: [{ engine: "gemini", status: "ok" }],
+    content: "Gemini grounded summary.\n\n[engine=gemini | trace=gemini:ok]",
+    citations: [{ url: sample.url, title: sample.title }],
+  });
+  expect("results" in clean).toBe(false);
+  expect(debug).toHaveBeenCalledWith(
+    "search-mesh web_search: engine_used=gemini fallback_trace=gemini:ok ignored_params=none",
+  );
+
+  const withIgnored = await search.execute({
+    query: "answer-ignored",
+    ui_lang: "zh-TW",
+    max_tokens: 1000,
+    freshness: "week",
+    date_after: "2026-01-01",
+    "secret_key\ninjected": "sensitive",
+    extra_custom: 42,
+  });
+  expect(withIgnored).toEqual({
+    engine_used: "gemini",
+    fallback_trace: [{ engine: "gemini", status: "ok" }],
+    ignored_params: ["freshness", "max_tokens", "ui_lang", "unknown:2"],
+    content:
+      "Gemini grounded summary.\n\n[engine=gemini | trace=gemini:ok | ignored=freshness,max_tokens,ui_lang,unknown:2]",
+    citations: [{ url: sample.url, title: sample.title }],
+  });
+  expect("results" in withIgnored).toBe(false);
+  expect(withIgnored.content).not.toContain("secret_key");
+  expect(withIgnored.content).not.toContain("extra_custom");
+  expect(debug).toHaveBeenCalledWith(
+    "search-mesh web_search: engine_used=gemini fallback_trace=gemini:ok ignored_params=freshness,max_tokens,ui_lang,unknown:2",
+  );
+  // Cache hit with different unknown key must not leak prior or new raw key names
+  const cachedClean = await search.execute({
+    query: "answer-ignored",
+    date_after: "2026-01-01",
+  });
+  expect(cachedClean).toEqual({
+    engine_used: "gemini",
+    fallback_trace: [{ engine: "gemini", status: "ok" }],
+    content: "Gemini grounded summary.\n\n[engine=gemini | trace=gemini:ok]",
+    citations: [{ url: sample.url, title: sample.title }],
+  });
+});
+
+it("falls back to results shape when Gemini succeeds without a summary or when citations are excluded by filters", async () => {
+  const { search } = registerProviders();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      jsonResponse({
+        candidates: [
+          {
+            content: { parts: [] },
+            groundingMetadata: {
+              groundingChunks: [
+                { web: { title: sample.title, uri: sample.url } },
+              ],
+            },
+          },
+        ],
+      }),
+    ),
+  );
+  const noSummary = await search.execute({ query: "gemini-no-summary" });
+  expect(noSummary).toMatchObject({
+    engine_used: "gemini",
+    results: [{ title: sample.title, url: sample.url, snippet: "" }],
+  });
+  expect("content" in noSummary).toBe(false);
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      jsonResponse({
+        candidates: [
+          {
+            content: {
+              parts: [{ text: "Summary mixing allowed and excluded sources." }],
+            },
+            groundingMetadata: {
+              groundingChunks: [
+                { web: { title: sample.title, uri: sample.url } },
+                {
+                  web: {
+                    title: "Excluded",
+                    uri: "https://other.org/secret",
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    ),
+  );
+  const mixedFiltered = await search.execute({
+    query: "gemini-mixed-filter",
+    domain_filter: ["example.com"],
+  });
+  expect(mixedFiltered).toMatchObject({
+    engine_used: "gemini",
+    results: [{ title: sample.title, url: sample.url, snippet: "" }],
+  });
+  expect("content" in mixedFiltered).toBe(false);
+  expect("summary" in mixedFiltered).toBe(false);
+
+  // Only the trailing footnote pushing over core's shared 20,000-char budget falls back to results
+  const footnoteBoundaryCitations = Array.from({ length: 10 }, (_, index) => ({
+    web: {
+      title: `Source ${index}`,
+      uri: `https://example.com/p/${index}/${"a".repeat(1_970)}`,
+    },
+  }));
+  // 10 * 1995 = 19,950 chars; raw summary (40 chars) fits under 20,000, but footnote pushes over
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      jsonResponse({
+        candidates: [
+          {
+            content: {
+              parts: [{ text: "Summary fits alone without the footnote." }],
+            },
+            groundingMetadata: { groundingChunks: footnoteBoundaryCitations },
+          },
+        ],
+      }),
+    ),
+  );
+  const footnoteExceeded = await search.execute({
+    query: "gemini-footnote-budget-exceeded",
+    count: 10,
+  });
+  expect(footnoteExceeded.engine_used).toBe("gemini");
+  expect("content" in footnoteExceeded).toBe(false);
+  expect(footnoteExceeded.results).toHaveLength(10);
+
+  // Special-token sanitization expansion pushing over 20,000-char budget falls back to results
+  const tokenExpansionCitations = Array.from({ length: 10 }, (_, index) => ({
+    web: {
+      title: `Source ${index}`,
+      uri: `https://example.com/p/${index}/${"b".repeat(1_950)}`,
+    },
+  }));
+  // 10 * 1975 = 19,750 chars; raw summary + footnote < 20,000, but 10x "<s>" expands by ~220 chars
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      jsonResponse({
+        candidates: [
+          {
+            content: {
+              parts: [{ text: `${"<s>".repeat(10)} short text` }],
+            },
+            groundingMetadata: { groundingChunks: tokenExpansionCitations },
+          },
+        ],
+      }),
+    ),
+  );
+  const sanitizedExceeded = await search.execute({
+    query: "gemini-sanitized-budget-exceeded",
+    count: 10,
+  });
+  expect(sanitizedExceeded.engine_used).toBe("gemini");
+  expect("content" in sanitizedExceeded).toBe(false);
+  expect(sanitizedExceeded.results).toHaveLength(10);
+});
+
+it("falls back to results shape when Gemini fails", async () => {
+  const { search, debug } = registerProviders();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: string | URL) => {
+      const target = new URL(input);
+      if (!target.hostname.includes("searx")) return jsonResponse({}, 429);
+      return jsonResponse({ results: [sample] });
+    }),
+  );
+  const out = await search.execute({
+    query: "fallback-results",
+    country: "TW",
+    ui_lang: "zh-TW",
+  });
+  expect(out).toMatchObject({
+    engine_used: "searxng",
+    ignored_params: ["country", "ui_lang"],
+    results: [sample],
+  });
+  expect("content" in out).toBe(false);
+  expect(debug).toHaveBeenCalledWith(
+    expect.stringContaining("engine_used=searxng"),
+  );
+  expect(debug).toHaveBeenCalledWith(
+    expect.stringContaining("ignored_params=country,ui_lang"),
+  );
+});
+
 const publicUrl = "https://93.184.215.14/article";
 
+it("retains auto mode by default in web_fetch provider so definitive origin statuses do not fall through to remote tiers", async () => {
+  const { fetch } = registerProviders();
+  const seenUrls: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: string | URL) => {
+      const target = String(input);
+      seenUrls.push(target);
+      if (target === publicUrl) {
+        return new Response(
+          '<html><body><form action="/signin"><input type="password"></form></body></html>',
+          { status: 403, headers: { "content-type": "text/html" } },
+        );
+      }
+      return jsonResponse({ data: { markdown: "Should not reach remote" } });
+    }),
+  );
+  await expect(fetch.execute({ url: publicUrl })).rejects.toThrow(
+    "search-mesh fetch failed: auth_required (login_wall_detected) — Retry with the browser tool (profile=openclaw) using the user's logged-in session.",
+  );
+  expect(seenUrls).toEqual([publicUrl]);
+});
+
 it.each([
-  ["Please sign in to continue.", "auth_required", "login_wall_detected"],
-  ["Verify you are human.", "captcha_blocked", "captcha_detected"],
-  ["", "error", "ssrf_blocked"],
+  [
+    "Please sign in to continue.",
+    "auth_required",
+    "login_wall_detected",
+    "Retry with the browser tool (profile=openclaw) using the user's logged-in session.",
+  ],
+  [
+    "Verify you are human.",
+    "captcha_blocked",
+    "captcha_detected",
+    "Stop and report the CAPTCHA block to the user; do not attempt to bypass.",
+  ],
+  ["", "error", "ssrf_blocked", ""],
 ])(
-  "throws a reason-only native fetch error for %s",
-  async (markdown, status, reason) => {
+  "throws a native fetch error with next_action when present for %s",
+  async (markdown, status, reason, nextAction) => {
     const { fetch } = registerProviders();
     vi.stubGlobal(
       "fetch",
@@ -255,9 +520,10 @@ it.each([
     const args = markdown
       ? { url: publicUrl, mode: "render" }
       : { url: "http://127.0.0.1", mode: "render" };
-    await expect(fetch.execute(args)).rejects.toThrow(
-      new Error(`search-mesh fetch failed: ${status} (${reason})`),
-    );
+    const expected = nextAction
+      ? `search-mesh fetch failed: ${status} (${reason}) — ${nextAction}`
+      : `search-mesh fetch failed: ${status} (${reason})`;
+    await expect(fetch.execute(args)).rejects.toThrow(new Error(expected));
   },
 );
 

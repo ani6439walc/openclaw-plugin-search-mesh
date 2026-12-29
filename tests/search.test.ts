@@ -173,6 +173,7 @@ describe("search routing", () => {
     expect(await createSearch()({ query: "failure" }, keyless)).toEqual({
       engine_used: null,
       results: [],
+      ignored_params: [],
       fallback_trace: [
         { engine: "gemini", status: "missing_credential" },
         { engine: "anysearch", status: "missing_credential" },
@@ -491,7 +492,7 @@ describe("search routing", () => {
     ).rejects.toThrow("invalid_date");
   });
 
-  it("rejects inverted date ranges and conflicting freshness + date bounds", async () => {
+  it("rejects inverted date ranges", async () => {
     await expect(
       createSearch()(
         {
@@ -502,16 +503,402 @@ describe("search routing", () => {
         keyless,
       ),
     ).rejects.toThrow("invalid_date_range");
-    await expect(
-      createSearch()(
-        {
-          query: "test",
-          freshness: "week",
-          date_after: "2026-01-01",
-        },
-        keyless,
+  });
+
+  it("prefers explicit date bounds over freshness and records freshness in ignored_params", async () => {
+    let seenUrl: URL | undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (raw: string | URL) => {
+        seenUrl = new URL(raw);
+        return jsonResponse({ results: [sample] });
+      }),
+    );
+    const out = await createSearch()(
+      {
+        query: "releases",
+        freshness: "week",
+        date_after: "2026-01-01",
+        date_before: "2026-03-31",
+      },
+      keyless,
+    );
+    expect(seenUrl?.searchParams.get("q")).toBe(
+      "releases after:2026-01-01 before:2026-03-31",
+    );
+    expect(seenUrl?.searchParams.get("time_range")).toBeNull();
+    expect(out.ignored_params).toEqual(["freshness"]);
+  });
+
+  it("forwards country and language (with search_lang fallback) per backend and silently ignores unsupported fields", async () => {
+    const seen: Record<string, unknown> = {};
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (raw: string | URL, init?: RequestInit) => {
+        const url = new URL(raw);
+        const body = requestBody(init);
+        if (url.hostname.includes("googleapis")) {
+          seen.geminiPrompt = body.contents[0].parts[0].text;
+          return jsonResponse({}, 429);
+        }
+        if (url.hostname === "api.anysearch.com") {
+          return mockMcp(init, (_name, args) => {
+            seen.anysearchQuery = args.query;
+            return { structuredContent: { results: [] } };
+          });
+        }
+        if (url.hostname === "api.firecrawl.dev") {
+          seen.firecrawlBody = body;
+          return jsonResponse({}, 429);
+        }
+        seen.searxngLanguage = url.searchParams.get("language");
+        seen.searxngCountry = url.searchParams.get("country");
+        return jsonResponse({ results: [sample] });
+      }),
+    );
+    const out = await createSearch()(
+      {
+        query: "openclaw",
+        country: "tw",
+        search_lang: "zh_Hant_tw",
+        ui_lang: "zh-TW",
+        max_tokens: 4000,
+        max_tokens_per_page: 1024,
+        custom_unknown: "ignored",
+      },
+      config,
+    );
+    expect(seen.geminiPrompt).toEqual(expect.stringContaining("country TW"));
+    expect(seen.geminiPrompt).toEqual(
+      expect.stringContaining("language zh-Hant-TW"),
+    );
+    expect(seen.anysearchQuery).toBe("openclaw");
+    expect(seen.firecrawlBody).toMatchObject({
+      query: "openclaw",
+      country: "TW",
+      lang: "zh",
+    });
+    expect(seen.searxngLanguage).toBe("zh-TW");
+    expect(seen.searxngCountry).toBeNull();
+    expect(out.engine_used).toBe("searxng");
+    expect(out.ignored_params).toEqual([
+      "country",
+      "max_tokens",
+      "max_tokens_per_page",
+      "ui_lang",
+      "unknown:1",
+    ]);
+  });
+
+  it("preserves operator-configured SearXNG default language unless overridden by a valid language", async () => {
+    const seenLanguages: (string | null)[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (raw: string | URL) => {
+        seenLanguages.push(new URL(raw).searchParams.get("language"));
+        return jsonResponse({ results: [sample] });
+      }),
+    );
+    const customSearx = {
+      ...keyless,
+      searxngUrl: "https://searx.example/search?format=json&language=en",
+    };
+    const search = createSearch();
+    await search({ query: "q-default" }, customSearx);
+    const invalidOut = await search(
+      { query: "q-invalid", language: "not a valid lang!" },
+      customSearx,
+    );
+    await search({ query: "q-override", language: "zh-TW" }, customSearx);
+    expect(seenLanguages).toEqual(["en", "en", "zh-TW"]);
+    expect(invalidOut.ignored_params).toEqual(["language"]);
+  });
+
+  it("drops Gemini summary when any grounding citation is excluded by domain_filter", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: "Summary referencing excluded domain." }],
+              },
+              groundingMetadata: {
+                groundingChunks: [
+                  { web: { title: sample.title, uri: sample.url } },
+                  {
+                    web: {
+                      title: "Excluded",
+                      uri: "https://excluded.org/page",
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
       ),
-    ).rejects.toThrow("conflicting_time_filters");
+    );
+    const out = await createSearch()(
+      { query: "mixed", domain_filter: ["example.com"] },
+      config,
+    );
+    expect(out.engine_used).toBe("gemini");
+    expect(out.results).toEqual([
+      { title: sample.title, url: sample.url, snippet: "" },
+    ]);
+    expect(out.summary).toBeUndefined();
+  });
+
+  it("drops Gemini summary when an unfiltered response drops an invalid or >2048-char citation URL, and falls back if none remain", async () => {
+    const overlongUrl = `https://example.com/${"a".repeat(2_040)}`;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: "Summary with an invalid citation." }],
+              },
+              groundingMetadata: {
+                groundingChunks: [
+                  { web: { title: sample.title, uri: sample.url } },
+                  { web: { title: "Invalid", uri: "not-a-url" } },
+                ],
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    const invalidDrop = await createSearch()(
+      { query: "unfiltered-bad" },
+      config,
+    );
+    expect(invalidDrop.engine_used).toBe("gemini");
+    expect(invalidDrop.summary).toBeUndefined();
+    expect(invalidDrop.results).toEqual([
+      { title: sample.title, url: sample.url, snippet: "" },
+    ]);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: "Summary with an overlong citation." }],
+              },
+              groundingMetadata: {
+                groundingChunks: [
+                  { web: { title: sample.title, uri: sample.url } },
+                  { web: { title: "Too Long", uri: overlongUrl } },
+                ],
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    const overlongDrop = await createSearch()(
+      { query: "unfiltered-overlong" },
+      config,
+    );
+    expect(overlongDrop.engine_used).toBe("gemini");
+    expect(overlongDrop.summary).toBeUndefined();
+    expect(overlongDrop.results).toEqual([
+      { title: sample.title, url: sample.url, snippet: "" },
+    ]);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (raw: string | URL) => {
+        const url = new URL(raw);
+        if (url.hostname.includes("googleapis")) {
+          return jsonResponse({
+            candidates: [
+              {
+                content: { parts: [{ text: "Only overlong citation." }] },
+                groundingMetadata: {
+                  groundingChunks: [
+                    { web: { title: "Too Long", uri: overlongUrl } },
+                  ],
+                },
+              },
+            ],
+          });
+        }
+        if (!url.hostname.includes("searx")) return jsonResponse({}, 429);
+        return jsonResponse({ results: [sample] });
+      }),
+    );
+    const allOverlongFallback = await createSearch()(
+      { query: "all-overlong" },
+      config,
+    );
+    expect(allOverlongFallback.engine_used).toBe("searxng");
+    expect(allOverlongFallback.fallback_trace[0]).toEqual({
+      engine: "gemini",
+      status: "empty_results",
+    });
+  });
+
+  it("checks the 2048-char URL cap after stripping fragments and tracking params", async () => {
+    const cleanableUrl = `https://example.com/page?utm_source=${"x".repeat(2_050)}#${"y".repeat(500)}`;
+    const stillOverlongAfterClean = `https://example.com/page?q=${"[".repeat(700)}&utm_medium=test`;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          candidates: [
+            {
+              content: { parts: [{ text: "Cleanable summary." }] },
+              groundingMetadata: {
+                groundingChunks: [
+                  { web: { title: sample.title, uri: cleanableUrl } },
+                ],
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    const cleaned = await createSearch()({ query: "cleanable-url" }, config);
+    expect(cleaned.engine_used).toBe("gemini");
+    expect(cleaned.summary).toBe("Cleanable summary.");
+    expect(cleaned.results).toEqual([
+      {
+        title: sample.title,
+        url: "https://example.com/page",
+        snippet: "",
+      },
+    ]);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          candidates: [
+            {
+              content: { parts: [{ text: "Should drop summary." }] },
+              groundingMetadata: {
+                groundingChunks: [
+                  { web: { title: sample.title, uri: sample.url } },
+                  {
+                    web: {
+                      title: "Expanded Query",
+                      uri: stillOverlongAfterClean,
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    const expandedDrop = await createSearch()(
+      { query: "expanded-overlong" },
+      config,
+    );
+    expect(expandedDrop.engine_used).toBe("gemini");
+    expect(expandedDrop.summary).toBeUndefined();
+    expect(expandedDrop.results).toEqual([
+      { title: sample.title, url: sample.url, snippet: "" },
+    ]);
+
+    const overRawCapUrl = `https://example.com/page?utm_source=${"x".repeat(4_100)}`;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          candidates: [
+            {
+              content: { parts: [{ text: "Over raw cap summary." }] },
+              groundingMetadata: {
+                groundingChunks: [
+                  { web: { title: sample.title, uri: sample.url } },
+                  { web: { title: "Too Big Raw", uri: overRawCapUrl } },
+                ],
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    const rawCapDrop = await createSearch()({ query: "over-raw-cap" }, config);
+    expect(rawCapDrop.engine_used).toBe("gemini");
+    expect(rawCapDrop.summary).toBeUndefined();
+    expect(rawCapDrop.results).toEqual([
+      { title: sample.title, url: sample.url, snippet: "" },
+    ]);
+  });
+
+  it("silently ignores country and language on AnySearch without mutating the query", async () => {
+    let seenQuery = "";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (raw: string | URL, init?: RequestInit) => {
+        const url = new URL(raw);
+        if (url.hostname.includes("googleapis")) return jsonResponse({}, 429);
+        return mockMcp(init, (_name, args) => {
+          seenQuery = String(args.query);
+          return { structuredContent: { results: [sample] } };
+        });
+      }),
+    );
+    const out = await createSearch()(
+      {
+        query: "typescript",
+        country: "US",
+        language: "en-US",
+      },
+      config,
+    );
+    expect(out.engine_used).toBe("anysearch");
+    expect(seenQuery).toBe("typescript");
+    expect(out.ignored_params).toEqual(["country", "language"]);
+  });
+
+  it("silently ignores malformed country/language values and keys cache independently by country and language", async () => {
+    const mock = vi.fn(async () => jsonResponse({ results: [sample] }));
+    vi.stubGlobal("fetch", mock);
+    const search = createSearch();
+    const invalid = await search(
+      { query: "k", country: "INVALID", language: "bad lang!" },
+      keyless,
+    );
+    expect(invalid.ignored_params).toEqual(["country", "language"]);
+    expect(mock).toHaveBeenCalledTimes(1);
+
+    await search({ query: "k", country: "TW" }, keyless);
+    expect(mock).toHaveBeenCalledTimes(2);
+    await search({ query: "k", country: "JP" }, keyless);
+    expect(mock).toHaveBeenCalledTimes(3);
+    await search({ query: "k", country: "TW", language: "zh-TW" }, keyless);
+    expect(mock).toHaveBeenCalledTimes(4);
+    await search({ query: "k", country: "TW", language: "en-US" }, keyless);
+    expect(mock).toHaveBeenCalledTimes(5);
+    // Same effective search with extra ignored param hits cache and reports new sanitized ignored_params
+    const cachedHit = await search(
+      {
+        query: "k",
+        country: "TW",
+        language: "zh-TW",
+        ui_lang: "zh-TW",
+        "raw_secret\nkey": "x",
+      },
+      keyless,
+    );
+    expect(mock).toHaveBeenCalledTimes(5);
+    expect(cachedHit.ignored_params).toEqual([
+      "country",
+      "ui_lang",
+      "unknown:1",
+    ]);
   });
 
   it("excludes valid pre-1970 historical dates while retaining undated rows", async () => {

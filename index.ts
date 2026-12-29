@@ -5,12 +5,17 @@ import {
 import { markdownToText } from "openclaw/plugin-sdk/provider-web-fetch";
 import { Type } from "typebox";
 import { fetchModes, runFetch } from "./src/fetch.js";
-import { createSearch, freshnessOptions, searchModes } from "./src/search.js";
-import { settings } from "./src/shared.js";
+import {
+  createSearch,
+  freshnessOptions,
+  MAX_ANSWER_OUTPUT_BUDGET,
+  searchModes,
+} from "./src/search.js";
+import { settings, type Trace } from "./src/shared.js";
 
 const id = "search-mesh";
 const searchDescription =
-  "Search the web with freshness, date-range, and domain filters across fallback backends.";
+  "Search the web with freshness, date-range, domain, country, and language filters across fallback backends.";
 const fetchDescription =
   "Extract a public web page in auto, fast, or render mode. Returns login or CAPTCHA guidance when blocked.";
 
@@ -30,6 +35,10 @@ const providerSearchParameters = Type.Object(
         { default: "any" },
       ),
     ),
+    country: Type.Optional(Type.String()),
+    language: Type.Optional(Type.String()),
+    search_lang: Type.Optional(Type.String()),
+    ui_lang: Type.Optional(Type.String()),
     domain_filter: Type.Optional(
       Type.Array(Type.String({ minLength: 1 }), { maxItems: 20 }),
     ),
@@ -39,8 +48,10 @@ const providerSearchParameters = Type.Object(
     date_before: Type.Optional(
       Type.String({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" }),
     ),
+    max_tokens: Type.Optional(Type.Number()),
+    max_tokens_per_page: Type.Optional(Type.Number()),
   },
-  { additionalProperties: false },
+  { additionalProperties: true },
 );
 
 const providerFetchParameters = Type.Object(
@@ -59,6 +70,27 @@ const providerFetchParameters = Type.Object(
   },
   { additionalProperties: false },
 );
+
+function formatTrace(trace: Trace): string {
+  return trace.map((step) => `${step.engine}:${step.status}`).join(",");
+}
+
+function maxSanitizedContentLength(value: string): number {
+  let delimiterCount = 0;
+  for (let i = 0; i < value.length; i++) {
+    const ch = value.charCodeAt(i);
+    if (ch === 60 || ch === 91 || ch === 93) delimiterCount++;
+  }
+  return value.length + delimiterCount * 22;
+}
+
+function buildAnswerFootnote(trace: Trace, ignoredParams: string[]): string {
+  const parts = [`engine=gemini`, `trace=${formatTrace(trace)}`];
+  if (ignoredParams.length > 0) {
+    parts.push(`ignored=${ignoredParams.join(",")}`);
+  }
+  return `[${parts.join(" | ")}]`;
+}
 
 function provider(key: "geminiApiKey" | "firecrawlApiKey") {
   const credentialPath = `plugins.entries.${id}.config.${key}`;
@@ -99,6 +131,37 @@ export default definePluginEntry({
             settings(config ?? api.config),
             context?.signal,
           );
+          api.logger?.debug?.(
+            `search-mesh web_search: engine_used=${output.engine_used ?? "none"} fallback_trace=${formatTrace(output.fallback_trace)} ignored_params=${output.ignored_params.length ? output.ignored_params.join(",") : "none"}`,
+          );
+          if (output.engine_used === "gemini" && output.summary) {
+            const note = buildAnswerFootnote(
+              output.fallback_trace,
+              output.ignored_params,
+            );
+            const content = `${output.summary}\n\n${note}`;
+            const citationUrlChars = output.results.reduce(
+              (total, row) => total + row.url.length,
+              0,
+            );
+            if (
+              citationUrlChars + maxSanitizedContentLength(content) <=
+              MAX_ANSWER_OUTPUT_BUDGET
+            ) {
+              return {
+                engine_used: output.engine_used,
+                fallback_trace: output.fallback_trace,
+                ...(output.ignored_params.length
+                  ? { ignored_params: output.ignored_params }
+                  : {}),
+                content,
+                citations: output.results.map((row) => ({
+                  url: row.url,
+                  title: row.title,
+                })),
+              };
+            }
+          }
           return {
             ...output,
             results: output.results.map((row) => ({
@@ -128,8 +191,12 @@ export default definePluginEntry({
               extractor: output.engine_used,
             };
           }
+          const nextAction =
+            "next_action" in output && output.next_action
+              ? ` — ${output.next_action}`
+              : "";
           throw new Error(
-            `search-mesh fetch failed: ${output.status} (${output.reason})`,
+            `search-mesh fetch failed: ${output.status} (${output.reason})${nextAction}`,
           );
         },
       }),
