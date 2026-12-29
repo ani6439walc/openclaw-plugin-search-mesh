@@ -63,7 +63,7 @@ export type SearchOutput = {
 
 const MAX_DOMAIN_FILTERS = 20;
 const MAX_URL_LENGTH = 2_048;
-const MAX_CITATION_URL_BUDGET = 20_000;
+export const MAX_ANSWER_OUTPUT_BUDGET = 20_000;
 const DOMAIN_PATTERN =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 const IPV4_PATTERN = /^\d+(?:\.\d+){3}$/;
@@ -477,7 +477,15 @@ function normalize(
         ? (row.imageUrl ?? row.image_url ?? row.img_src ?? row.url ?? row.link)
         : (row.url ?? row.link),
     );
-    if (!url || url.href.length > MAX_URL_LENGTH) {
+    if (!url) {
+      droppedAny = true;
+      continue;
+    }
+    url.hash = "";
+    for (const name of Array.from(url.searchParams.keys())) {
+      if (/^(utm_.*|fbclid|gclid)$/i.test(name)) url.searchParams.delete(name);
+    }
+    if (url.href.length > MAX_URL_LENGTH) {
       droppedAny = true;
       continue;
     }
@@ -503,10 +511,6 @@ function normalize(
           continue;
         }
       }
-    }
-    url.hash = "";
-    for (const name of Array.from(url.searchParams.keys())) {
-      if (/^(utm_.*|fbclid|gclid)$/i.test(name)) url.searchParams.delete(name);
     }
     const canonical = new URL(url);
     canonical.searchParams.sort();
@@ -703,7 +707,7 @@ export function createSearch() {
         const canKeepSummary =
           engine === "gemini" &&
           !droppedAny &&
-          citationUrlChars <= MAX_CITATION_URL_BUDGET;
+          citationUrlChars + rawSummary.length < MAX_ANSWER_OUTPUT_BUDGET;
         const summary = canKeepSummary ? rawSummary : "";
         const ignored_params = mergeIgnored(
           baseIgnored,

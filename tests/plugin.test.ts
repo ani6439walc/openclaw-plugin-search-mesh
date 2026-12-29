@@ -377,6 +377,36 @@ it("falls back to results shape when Gemini succeeds without a summary or when c
   });
   expect("content" in mixedFiltered).toBe(false);
   expect("summary" in mixedFiltered).toBe(false);
+
+  // Citations + summary + footnote exceeding core's shared 20,000-char budget fall back to results
+  const longCitations = Array.from({ length: 10 }, (_, index) => ({
+    web: {
+      title: `Source ${index}`,
+      uri: `https://example.com/p/${index}/${"a".repeat(1_975)}`,
+    },
+  }));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      jsonResponse({
+        candidates: [
+          {
+            content: {
+              parts: [{ text: "Grounded summary that would be crowded out." }],
+            },
+            groundingMetadata: { groundingChunks: longCitations },
+          },
+        ],
+      }),
+    ),
+  );
+  const budgetExceeded = await search.execute({
+    query: "gemini-budget-exceeded",
+    count: 10,
+  });
+  expect(budgetExceeded.engine_used).toBe("gemini");
+  expect("content" in budgetExceeded).toBe(false);
+  expect(budgetExceeded.results).toHaveLength(10);
 });
 
 it("falls back to results shape when Gemini fails", async () => {

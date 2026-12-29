@@ -746,6 +746,71 @@ describe("search routing", () => {
     });
   });
 
+  it("checks the 2048-char URL cap after stripping fragments and tracking params", async () => {
+    const cleanableUrl = `https://example.com/page?utm_source=${"x".repeat(2_050)}#${"y".repeat(500)}`;
+    const stillOverlongAfterClean = `https://example.com/page?q=${"[".repeat(700)}&utm_medium=test`;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          candidates: [
+            {
+              content: { parts: [{ text: "Cleanable summary." }] },
+              groundingMetadata: {
+                groundingChunks: [
+                  { web: { title: sample.title, uri: cleanableUrl } },
+                ],
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    const cleaned = await createSearch()({ query: "cleanable-url" }, config);
+    expect(cleaned.engine_used).toBe("gemini");
+    expect(cleaned.summary).toBe("Cleanable summary.");
+    expect(cleaned.results).toEqual([
+      {
+        title: sample.title,
+        url: "https://example.com/page",
+        snippet: "",
+      },
+    ]);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          candidates: [
+            {
+              content: { parts: [{ text: "Should drop summary." }] },
+              groundingMetadata: {
+                groundingChunks: [
+                  { web: { title: sample.title, uri: sample.url } },
+                  {
+                    web: {
+                      title: "Expanded Query",
+                      uri: stillOverlongAfterClean,
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    const expandedDrop = await createSearch()(
+      { query: "expanded-overlong" },
+      config,
+    );
+    expect(expandedDrop.engine_used).toBe("gemini");
+    expect(expandedDrop.summary).toBeUndefined();
+    expect(expandedDrop.results).toEqual([
+      { title: sample.title, url: sample.url, snippet: "" },
+    ]);
+  });
+
   it("silently ignores country and language on AnySearch without mutating the query", async () => {
     let seenQuery = "";
     vi.stubGlobal(

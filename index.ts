@@ -5,7 +5,12 @@ import {
 import { markdownToText } from "openclaw/plugin-sdk/provider-web-fetch";
 import { Type } from "typebox";
 import { fetchModes, runFetch } from "./src/fetch.js";
-import { createSearch, freshnessOptions, searchModes } from "./src/search.js";
+import {
+  createSearch,
+  freshnessOptions,
+  MAX_ANSWER_OUTPUT_BUDGET,
+  searchModes,
+} from "./src/search.js";
 import { settings, type Trace } from "./src/shared.js";
 
 const id = "search-mesh";
@@ -125,18 +130,25 @@ export default definePluginEntry({
               output.fallback_trace,
               output.ignored_params,
             );
-            return {
-              engine_used: output.engine_used,
-              fallback_trace: output.fallback_trace,
-              ...(output.ignored_params.length
-                ? { ignored_params: output.ignored_params }
-                : {}),
-              content: `${output.summary}\n\n${note}`,
-              citations: output.results.map((row) => ({
-                url: row.url,
-                title: row.title,
-              })),
-            };
+            const content = `${output.summary}\n\n${note}`;
+            const citationUrlChars = output.results.reduce(
+              (total, row) => total + row.url.length,
+              0,
+            );
+            if (citationUrlChars + content.length <= MAX_ANSWER_OUTPUT_BUDGET) {
+              return {
+                engine_used: output.engine_used,
+                fallback_trace: output.fallback_trace,
+                ...(output.ignored_params.length
+                  ? { ignored_params: output.ignored_params }
+                  : {}),
+                content,
+                citations: output.results.map((row) => ({
+                  url: row.url,
+                  title: row.title,
+                })),
+              };
+            }
           }
           return {
             ...output,
