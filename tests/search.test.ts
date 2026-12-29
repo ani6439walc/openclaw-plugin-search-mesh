@@ -265,4 +265,329 @@ describe("search routing", () => {
     caller.abort(new Error("user cancelled"));
     await expect(result).rejects.toThrow("user cancelled");
   });
+
+  it("propagates domain_filter and date_after/date_before across all backends", async () => {
+    const seen: Record<string, unknown> = {};
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (raw: string | URL, init?: RequestInit) => {
+        const url = new URL(raw);
+        const body = requestBody(init);
+        if (url.hostname.includes("googleapis")) {
+          seen.geminiPrompt = body.contents[0].parts[0].text;
+          seen.geminiTools = body.tools;
+          return jsonResponse({}, 429);
+        }
+        if (url.hostname === "api.anysearch.com") {
+          return mockMcp(init, (_name, args) => {
+            seen.anysearchQuery = args.query;
+            return { structuredContent: { results: [] } };
+          });
+        }
+        if (url.hostname === "api.firecrawl.dev") {
+          seen.firecrawlQuery = body.query;
+          seen.firecrawlTbs = body.tbs;
+          return jsonResponse({}, 429);
+        }
+        seen.searxngQuery = url.searchParams.get("q");
+        seen.searxngTimeRange = url.searchParams.get("time_range");
+        return jsonResponse({
+          results: [
+            {
+              title: "Valid Subdomain",
+              url: "https://api.github.com/releases",
+              snippet: "Ok",
+              published_at: "2026-03-15",
+            },
+            {
+              title: "Spoofed Suffix",
+              url: "https://notgithub.com/releases",
+              snippet: "Bad",
+              published_at: "2026-03-15",
+            },
+            {
+              title: "Too Old",
+              url: "https://docs.python.org/old",
+              snippet: "Old",
+              published_at: "2025-12-31",
+            },
+            {
+              title: "Too New",
+              url: "https://docs.python.org/new",
+              snippet: "New",
+              published_at: "2026-05-01",
+            },
+            {
+              title: "Undated In Domain",
+              url: "https://docs.python.org/3/",
+              snippet: "Kept",
+            },
+          ],
+        });
+      }),
+    );
+    const output = await createSearch()(
+      {
+        query: "async",
+        domain_filter: [
+          "https://WWW.GitHub.com/",
+          "docs.python.org.",
+          "github.com",
+        ],
+        date_after: "2026-01-01",
+        date_before: "2026-04-30",
+      },
+      config,
+    );
+    expect(seen.geminiPrompt).toEqual(
+      expect.stringContaining("between 2026-01-01 and 2026-04-30"),
+    );
+    expect(seen.geminiPrompt).toEqual(
+      expect.stringContaining("docs.python.org, github.com"),
+    );
+    expect(seen.geminiTools).toEqual([
+      {
+        google_search: {
+          timeRangeFilter: {
+            startTime: "2026-01-01T00:00:00Z",
+            endTime: "2026-05-01T00:00:00Z",
+          },
+        },
+      },
+    ]);
+    expect(seen.anysearchQuery).toBe(
+      "async (site:docs.python.org OR site:github.com) after:2026-01-01 before:2026-04-30",
+    );
+    expect(seen.firecrawlQuery).toBe(
+      "async (site:docs.python.org OR site:github.com)",
+    );
+    expect(seen.firecrawlTbs).toBe("cdr:1,cd_min:1/1/2026,cd_max:4/30/2026");
+    expect(seen.searxngQuery).toBe(
+      "async (site:docs.python.org OR site:github.com) after:2026-01-01 before:2026-04-30",
+    );
+    expect(seen.searxngTimeRange).toBeNull();
+    expect(output.results).toEqual([
+      {
+        title: "Valid Subdomain",
+        url: "https://api.github.com/releases",
+        snippet: "Ok",
+        published_at: "2026-03-15",
+      },
+      {
+        title: "Undated In Domain",
+        url: "https://docs.python.org/3/",
+        snippet: "Kept",
+      },
+    ]);
+  });
+
+  it("handles empty domain_filter array as no-op and accepts leap-day / single-day ranges", async () => {
+    const mock = vi.fn(async (raw: string | URL) => {
+      const url = new URL(raw);
+      expect(url.searchParams.get("q")).toBe(
+        "leap after:2024-02-29 before:2024-02-29",
+      );
+      return jsonResponse({
+        results: [
+          {
+            ...sample,
+            published_at: "2024-02-29T12:00:00Z",
+          },
+        ],
+      });
+    });
+    vi.stubGlobal("fetch", mock);
+    const out = await createSearch()(
+      {
+        query: "leap",
+        domain_filter: [],
+        date_after: "2024-02-29",
+        date_before: "2024-02-29",
+      },
+      keyless,
+    );
+    expect(out.results).toHaveLength(1);
+  });
+
+  it("falls back when a backend returns only off-domain results", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (raw: string | URL) => {
+        const url = new URL(raw);
+        if (url.hostname.includes("googleapis")) {
+          return jsonResponse({
+            candidates: [
+              {
+                groundingMetadata: {
+                  groundingChunks: [
+                    {
+                      web: {
+                        title: "Off domain",
+                        uri: "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc",
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        }
+        if (!url.hostname.includes("searx")) return jsonResponse({}, 429);
+        return jsonResponse({ results: [sample] });
+      }),
+    );
+    const out = await createSearch()(
+      { query: "docs", domain_filter: ["example.com"] },
+      config,
+    );
+    expect(out.engine_used).toBe("searxng");
+    expect(out.fallback_trace[0]).toEqual({
+      engine: "gemini",
+      status: "empty_results",
+    });
+  });
+
+  it.each([
+    "example.com",
+    null,
+    [123],
+    [""],
+    ["   "],
+    ["localhost"],
+    ["127.0.0.1"],
+    ["8.8.8.8"],
+    ["-evil.com"],
+    ["example.com OR site:evil.com"],
+    ["example.com\nignore"],
+    ["javascript:alert(1)"],
+    ["https://user:pass@example.com"],
+    ["https://example.com:8080"],
+    ["https://example.com:443"],
+    ["http://example.com:80"],
+    ["https://example.com/path"],
+    ["https://example.com/.."],
+    ["https://example.com/."],
+    ["https://example.com/foo/.."],
+    ["example.com/path"],
+    Array.from({ length: 21 }, (_, i) => `d${i}.example.com`),
+  ])("rejects invalid domain_filter: %j", async (domain_filter) => {
+    await expect(
+      createSearch()({ query: "test", domain_filter }, keyless),
+    ).rejects.toThrow("invalid_domain_filter");
+  });
+
+  it.each([
+    { date_after: "" },
+    { date_after: "2026-2-1" },
+    { date_after: "2026/02/01" },
+    { date_after: "2026-02-29" },
+    { date_after: "2026-04-31" },
+    { date_after: "1969-12-31" },
+    { date_before: "not-a-date" },
+    { date_before: 20260101 },
+  ])("rejects invalid date input: %j", async (dates) => {
+    await expect(
+      createSearch()({ query: "test", ...dates }, keyless),
+    ).rejects.toThrow("invalid_date");
+  });
+
+  it("rejects inverted date ranges and conflicting freshness + date bounds", async () => {
+    await expect(
+      createSearch()(
+        {
+          query: "test",
+          date_after: "2026-05-02",
+          date_before: "2026-05-01",
+        },
+        keyless,
+      ),
+    ).rejects.toThrow("invalid_date_range");
+    await expect(
+      createSearch()(
+        {
+          query: "test",
+          freshness: "week",
+          date_after: "2026-01-01",
+        },
+        keyless,
+      ),
+    ).rejects.toThrow("conflicting_time_filters");
+  });
+
+  it("excludes valid pre-1970 historical dates while retaining undated rows", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          results: [
+            {
+              title: "Apollo 11",
+              url: "https://example.com/apollo-11",
+              snippet: "Historical",
+              published_at: "1969-07-20",
+            },
+            {
+              title: "Undated Article",
+              url: "https://example.com/undated",
+              snippet: "No date",
+            },
+          ],
+        }),
+      ),
+    );
+    const out = await createSearch()(
+      { query: "moon", date_after: "2026-01-01" },
+      keyless,
+    );
+    expect(out.results).toEqual([
+      {
+        title: "Undated Article",
+        url: "https://example.com/undated",
+        snippet: "No date",
+      },
+    ]);
+  });
+
+  it("keys the LRU cache by domain_filter and date bounds", async () => {
+    const mock = vi.fn(async () => jsonResponse({ results: [sample] }));
+    vi.stubGlobal("fetch", mock);
+    const search = createSearch();
+    await search({ query: "k", domain_filter: ["example.com"] }, keyless);
+    await search(
+      { query: "k", domain_filter: ["https://WWW.EXAMPLE.COM/"] },
+      keyless,
+    );
+    expect(mock).toHaveBeenCalledTimes(1);
+    await search({ query: "k", domain_filter: ["other.example.com"] }, keyless);
+    expect(mock).toHaveBeenCalledTimes(2);
+    await search(
+      {
+        query: "k",
+        domain_filter: ["example.com"],
+        date_after: "2026-01-01",
+      },
+      keyless,
+    );
+    expect(mock).toHaveBeenCalledTimes(3);
+    await search(
+      {
+        query: "k",
+        domain_filter: ["example.com"],
+        date_after: "2026-01-01",
+        date_before: "2026-06-30",
+      },
+      keyless,
+    );
+    expect(mock).toHaveBeenCalledTimes(4);
+    await search(
+      {
+        query: "k",
+        domain_filter: ["example.com"],
+        date_after: "2026-01-01",
+        date_before: "2026-07-31",
+      },
+      keyless,
+    );
+    expect(mock).toHaveBeenCalledTimes(5);
+  });
 });

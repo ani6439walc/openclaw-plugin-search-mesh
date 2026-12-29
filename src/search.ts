@@ -1,3 +1,4 @@
+import { isBlockedHostnameOrIp } from "openclaw/plugin-sdk/ssrf-runtime";
 import { createAnySearch, openAnySearch } from "./anysearch.js";
 import {
   abortable,
@@ -26,15 +27,23 @@ export const searchModes = [
   "social",
   "images",
 ] as const;
-export const freshnessOptions = ["day", "week", "month", "any"] as const;
+export const freshnessOptions = [
+  "day",
+  "week",
+  "month",
+  "year",
+  "any",
+] as const;
 type Mode = (typeof searchModes)[number];
-export const providerFreshnessOptions = [...freshnessOptions, "year"] as const;
-type Freshness = (typeof providerFreshnessOptions)[number];
+type Freshness = (typeof freshnessOptions)[number];
 type Search = {
   query: string;
   count: number;
   mode: Mode;
   freshness: Freshness;
+  domainFilter?: string[];
+  dateAfter?: string;
+  dateBefore?: string;
 };
 type Result = {
   title: string;
@@ -49,6 +58,155 @@ type SearchOutput = {
   summary?: string;
 };
 
+const MAX_DOMAIN_FILTERS = 20;
+const DOMAIN_PATTERN =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const IPV4_PATTERN = /^\d+(?:\.\d+){3}$/;
+const ISO_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+const ORIGIN_PATTERN = /^https?:\/\/([^/?#:@]+)\/*$/i;
+
+function normalizeDomainEntry(raw: unknown): string {
+  if (typeof raw !== "string") throw new Failure("invalid_domain_filter");
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s"'`\\<>|;,]/.test(trimmed)) {
+    throw new Failure("invalid_domain_filter");
+  }
+  let host: string;
+  if (trimmed.includes("://")) {
+    const originMatch = ORIGIN_PATTERN.exec(trimmed);
+    if (!originMatch) {
+      throw new Failure("invalid_domain_filter");
+    }
+    const parsed = URL.parse(trimmed);
+    if (
+      !parsed ||
+      !["http:", "https:"].includes(parsed.protocol) ||
+      parsed.username ||
+      parsed.password ||
+      parsed.port ||
+      parsed.pathname !== "/" ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      throw new Failure("invalid_domain_filter");
+    }
+    host = parsed.hostname;
+  } else {
+    if (/[/?#:@]/.test(trimmed.replace(/\/+$/, ""))) {
+      throw new Failure("invalid_domain_filter");
+    }
+    host = trimmed.replace(/\/+$/, "");
+  }
+  host = host.toLowerCase().replace(/\.+$/, "");
+  if (host.startsWith("www.") && host.slice(4).includes(".")) {
+    host = host.slice(4);
+  }
+  if (
+    !host ||
+    host.length > 253 ||
+    !DOMAIN_PATTERN.test(host) ||
+    IPV4_PATTERN.test(host) ||
+    isBlockedHostnameOrIp(host)
+  ) {
+    throw new Failure("invalid_domain_filter");
+  }
+  return host;
+}
+
+function parseDomainFilter(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new Failure("invalid_domain_filter");
+  if (value.length === 0) return undefined;
+  if (value.length > MAX_DOMAIN_FILTERS) {
+    throw new Failure("invalid_domain_filter");
+  }
+  const normalized = Array.from(
+    new Set(value.map(normalizeDomainEntry)),
+  ).sort();
+  return normalized.length ? normalized : undefined;
+}
+
+function parseCalendarIsoDate(raw: string): string | undefined {
+  const match = ISO_DATE_PATTERN.exec(raw);
+  if (!match) return undefined;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(0, 0, 0, 0);
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    return undefined;
+  }
+  return raw;
+}
+
+function parseIsoDate(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") throw new Failure("invalid_date");
+  const trimmed = value.trim();
+  const valid = parseCalendarIsoDate(trimmed);
+  if (!valid) throw new Failure("invalid_date");
+  const year = Number(valid.slice(0, 4));
+  if (year < 1970 || year > 9999) throw new Failure("invalid_date");
+  return valid;
+}
+
+function isoDateExclusiveEnd(isoDate: string): string {
+  const [year, month, day] = isoDate.split("-").map(Number);
+  const next = new Date(Date.UTC(year, month - 1, day + 1));
+  return next.toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+function toFirecrawlDate(isoDate: string): string {
+  const [year, month, day] = isoDate.split("-").map(Number);
+  return `${month}/${day}/${year}`;
+}
+
+function buildSiteClause(domains?: string[]): string {
+  if (!domains?.length) return "";
+  if (domains.length === 1) return `site:${domains[0]}`;
+  return `(${domains.map((d) => `site:${d}`).join(" OR ")})`;
+}
+
+function buildOperatorQuery(
+  query: string,
+  domains?: string[],
+  dateAfter?: string,
+  dateBefore?: string,
+): string {
+  const parts = [query];
+  const site = buildSiteClause(domains);
+  if (site) parts.push(site);
+  if (dateAfter) parts.push(`after:${dateAfter}`);
+  if (dateBefore) parts.push(`before:${dateBefore}`);
+  return parts.join(" ");
+}
+
+function hostMatchesDomainFilter(hostname: string, domains: string[]): boolean {
+  const normalized = hostname.toLowerCase().replace(/\.+$/, "");
+  return domains.some(
+    (domain) => normalized === domain || normalized.endsWith(`.${domain}`),
+  );
+}
+
+function extractPublishedIsoDate(published: string): string | undefined {
+  const trimmed = published.trim();
+  if (!trimmed) return undefined;
+  const isoPrefix = /^(\d{4}-\d{2}-\d{2})(?:$|[T\s])/.exec(trimmed);
+  if (isoPrefix) {
+    return parseCalendarIsoDate(isoPrefix[1]);
+  }
+  const timestamp = Date.parse(trimmed);
+  if (!Number.isFinite(timestamp)) return undefined;
+  return new Date(timestamp).toISOString().slice(0, 10);
+}
+
 const guidance: Record<Exclude<Mode, "images">, string> = {
   general: "Prioritize credible sources relevant to the query.",
   news: "Prioritize the latest news reporting and include publication dates.",
@@ -61,18 +219,41 @@ const guidance: Record<Exclude<Mode, "images">, string> = {
 async function gemini(settings: Settings, search: Search, signal: AbortSignal) {
   const key = await settings.key("geminiApiKey");
   signal.throwIfAborted();
-  const { query, freshness, mode, count } = search;
+  const { query, freshness, mode, count, domainFilter, dateAfter, dateBefore } =
+    search;
   const time =
-    freshness === "any"
-      ? "Any publication date is acceptable."
-      : `Prioritize results from the past ${freshness}.`;
-  const prompt = `Use Google Search to answer with a concise grounded summary and up to ${count} sources. ${guidance[mode as keyof typeof guidance]} ${time}\nSearch query: ${query}`;
+    dateAfter && dateBefore
+      ? `Only include results published between ${dateAfter} and ${dateBefore}.`
+      : dateAfter
+        ? `Only include results published on or after ${dateAfter}.`
+        : dateBefore
+          ? `Only include results published on or before ${dateBefore}.`
+          : freshness === "any"
+            ? "Any publication date is acceptable."
+            : `Prioritize results from the past ${freshness}.`;
+  const domainHint = domainFilter?.length
+    ? ` Restrict results to these domains: ${domainFilter.join(", ")}.`
+    : "";
+  const prompt = `Use Google Search to answer with a concise grounded summary and up to ${count} sources. ${guidance[mode as keyof typeof guidance]} ${time}${domainHint}\nSearch query: ${query}`;
+  const googleSearchTool: Record<string, unknown> = {};
+  if (dateAfter || dateBefore) {
+    const startTime = dateAfter
+      ? `${dateAfter}T00:00:00Z`
+      : "1970-01-01T00:00:00Z";
+    const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+    const endTime = dateBefore
+      ? isoDateExclusiveEnd(dateBefore)
+      : nowIso > startTime
+        ? nowIso
+        : isoDateExclusiveEnd(dateAfter!);
+    googleSearchTool.timeRangeFilter = { startTime, endTime };
+  }
   const response = await json(
     await post(
       `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(settings.geminiModel)}:generateContent`,
       {
         contents: [{ parts: [{ text: prompt }] }],
-        tools: [{ google_search: {} }],
+        tools: [{ google_search: googleSearchTool }],
       },
       signal,
       { "x-goog-api-key": key },
@@ -113,26 +294,37 @@ async function firecrawl(
 ) {
   const key = await settings.key("firecrawlApiKey");
   signal.throwIfAborted();
-  const { query, count, mode, freshness } = search;
+  const { query, count, mode, freshness, domainFilter, dateAfter, dateBefore } =
+    search;
   const categories =
     mode === "tech"
       ? ["developer"]
       : mode === "academic"
         ? ["research"]
         : undefined;
-  const tbs = {
-    day: "qdr:d",
-    week: "qdr:w",
-    month: "qdr:m",
-    year: "qdr:y",
-    any: undefined,
-  }[freshness];
+  let tbs: string | undefined;
+  if (dateAfter || dateBefore) {
+    const parts = ["cdr:1"];
+    if (dateAfter) parts.push(`cd_min:${toFirecrawlDate(dateAfter)}`);
+    if (dateBefore) parts.push(`cd_max:${toFirecrawlDate(dateBefore)}`);
+    tbs = parts.join(",");
+  } else {
+    tbs = {
+      day: "qdr:d",
+      week: "qdr:w",
+      month: "qdr:m",
+      year: "qdr:y",
+      any: undefined,
+    }[freshness];
+  }
+  const site = buildSiteClause(domainFilter);
+  const searchQuery = site ? `${query} ${site}` : query;
   const source = mode === "news" || mode === "images" ? mode : "web";
   const response = await json(
     await post(
       "https://api.firecrawl.dev/v2/search",
       {
-        query,
+        query: searchQuery,
         limit: count,
         sources: [source],
         categories,
@@ -166,7 +358,15 @@ async function searxng(
     social: "general",
   };
   url.searchParams.set("format", "json");
-  url.searchParams.set("q", search.query);
+  url.searchParams.set(
+    "q",
+    buildOperatorQuery(
+      search.query,
+      search.domainFilter,
+      search.dateAfter,
+      search.dateBefore,
+    ),
+  );
   url.searchParams.set("categories", categories[search.mode]);
   if (search.freshness !== "any")
     url.searchParams.set("time_range", search.freshness);
@@ -175,7 +375,8 @@ async function searxng(
   return { results: rows(response.results) };
 }
 
-function normalize(input: unknown[], count: number, mode: Mode): Result[] {
+function normalize(input: unknown[], search: Search): Result[] {
+  const { count, mode, domainFilter, dateAfter, dateBefore } = search;
   const result: Result[] = [];
   const seen = new Set<string>();
   for (const item of input) {
@@ -186,6 +387,22 @@ function normalize(input: unknown[], count: number, mode: Mode): Result[] {
         : (row.url ?? row.link),
     );
     if (!url || url.href.length > 4096) continue;
+    if (
+      domainFilter?.length &&
+      !hostMatchesDomainFilter(url.hostname, domainFilter)
+    ) {
+      continue;
+    }
+    const published = text(
+      row.published_at ?? row.published ?? row.publishedDate ?? row.date,
+    );
+    if ((dateAfter || dateBefore) && published) {
+      const publishedDate = extractPublishedIsoDate(published);
+      if (publishedDate) {
+        if (dateAfter && publishedDate < dateAfter) continue;
+        if (dateBefore && publishedDate > dateBefore) continue;
+      }
+    }
     url.hash = "";
     for (const name of Array.from(url.searchParams.keys())) {
       if (/^(utm_.*|fbclid|gclid)$/i.test(name)) url.searchParams.delete(name);
@@ -199,9 +416,6 @@ function normalize(input: unknown[], count: number, mode: Mode): Result[] {
     const snippet = text(row.snippet ?? row.description ?? row.content).slice(
       0,
       1_200,
-    );
-    const published = text(
-      row.published_at ?? row.published ?? row.publishedDate ?? row.date,
     );
     result.push({
       title,
@@ -229,15 +443,31 @@ export function createSearch() {
     args: Record<string, unknown>,
     settings: Settings,
     parent?: AbortSignal,
-    freshnessValues: readonly Freshness[] = freshnessOptions,
   ): Promise<SearchOutput> => {
     parent?.throwIfAborted();
     const query = text(args.query);
     if (!query) throw new Failure("missing_query");
     const mode = choice(args.mode, searchModes, "general");
-    const freshness = choice(args.freshness, freshnessValues, "any");
+    const freshness = choice(args.freshness, freshnessOptions, "any");
     const count = positiveInt(args.count, 5, 10);
-    const search = { query, count, mode, freshness };
+    const domainFilter = parseDomainFilter(args.domain_filter);
+    const dateAfter = parseIsoDate(args.date_after);
+    const dateBefore = parseIsoDate(args.date_before);
+    if (freshness !== "any" && (dateAfter || dateBefore)) {
+      throw new Failure("conflicting_time_filters");
+    }
+    if (dateAfter && dateBefore && dateAfter > dateBefore) {
+      throw new Failure("invalid_date_range");
+    }
+    const search: Search = {
+      query,
+      count,
+      mode,
+      freshness,
+      ...(domainFilter ? { domainFilter } : {}),
+      ...(dateAfter ? { dateAfter } : {}),
+      ...(dateBefore ? { dateBefore } : {}),
+    };
     const key = JSON.stringify(search);
     const cached = cache.get(key);
     cache.delete(key);
@@ -254,10 +484,16 @@ export function createSearch() {
       anysearch: async (signal: AbortSignal) => {
         const secret = await settings.key("anySearchApiKey");
         const call = await openAnySearch(secret, signal);
+        const baseQuery = buildOperatorQuery(
+          query,
+          domainFilter,
+          dateAfter,
+          dateBefore,
+        );
         const searchQuery =
           freshness === "any"
-            ? query
-            : `${query} (published in the past ${freshness})`;
+            ? baseQuery
+            : `${baseQuery} (published in the past ${freshness})`;
         return { results: await anySearch(call, searchQuery, mode, count) };
       },
     };
@@ -271,7 +507,7 @@ export function createSearch() {
       const signal = deadline(limits[engine], chain);
       try {
         const payload = await abortable(signal, () => engines[engine](signal));
-        const results = normalize(payload.results, count, mode);
+        const results = normalize(payload.results, search);
         if (!results.length) throw new Failure("empty_results");
         fallback_trace.push({ engine, status: "ok" });
         const summary = "summary" in payload ? text(payload.summary) : "";
