@@ -14,7 +14,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("registers credential-optional SDK providers and two independent tool schemas", () => {
+it("registers credential-optional SDK providers without explicit tools", () => {
   const api = {
     config: {},
     registerTool: vi.fn(),
@@ -28,32 +28,44 @@ it("registers credential-optional SDK providers and two independent tool schemas
   expect(api.registerWebFetchProvider).toHaveBeenCalledWith(
     expect.objectContaining({ id: "search-mesh", requiresCredential: false }),
   );
-  expect(api.registerTool.mock.calls.map(([tool]) => tool.name)).toEqual([
-    "search_mesh_search",
-    "search_mesh_fetch",
-  ]);
-  expect(
-    api.registerTool.mock.calls[0][0].parameters.properties.mode.anyOf,
-  ).toHaveLength(6);
-  expect(
-    api.registerTool.mock.calls[1][0].parameters.properties.mode.anyOf,
-  ).toHaveLength(3);
+  expect(api.registerTool).not.toHaveBeenCalled();
+  const searchTool = api.registerWebSearchProvider.mock.calls[0][0].createTool(
+    {},
+  );
+  expect(searchTool.parameters.properties.domain_filter).toBeDefined();
+  expect(searchTool.parameters.properties.date_after).toBeDefined();
+  expect(searchTool.parameters.properties.date_before).toBeDefined();
 });
 
-it("honors limited registration modes and web tool enable flags", () => {
+it.each(["discovery", "tool-discovery", "full"] as const)(
+  "registers providers only in %s registration mode",
+  (registrationMode) => {
+    const api = {
+      config: {},
+      registrationMode,
+      registerTool: vi.fn(),
+      registerWebSearchProvider: vi.fn(),
+      registerWebFetchProvider: vi.fn(),
+    };
+    entry.register(api as unknown as OpenClawPluginApi);
+    expect(api.registerTool).not.toHaveBeenCalled();
+    expect(api.registerWebSearchProvider).toHaveBeenCalledTimes(1);
+    expect(api.registerWebFetchProvider).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("skips registration in unsupported registration modes", () => {
   const api = {
-    config: { tools: { web: { fetch: { enabled: false } } } },
-    registrationMode: "tool-discovery",
+    config: {},
+    registrationMode: "setup-only",
     registerTool: vi.fn(),
     registerWebSearchProvider: vi.fn(),
     registerWebFetchProvider: vi.fn(),
   };
   entry.register(api as unknown as OpenClawPluginApi);
-  expect(api.registerTool.mock.calls.map(([tool]) => tool.name)).toEqual([
-    "search_mesh_search",
-  ]);
-  expect(api.registerWebSearchProvider).toHaveBeenCalledTimes(1);
-  expect(api.registerWebFetchProvider).toHaveBeenCalledTimes(1);
+  expect(api.registerTool).not.toHaveBeenCalled();
+  expect(api.registerWebSearchProvider).not.toHaveBeenCalled();
+  expect(api.registerWebFetchProvider).not.toHaveBeenCalled();
 });
 
 it("resolves OpenClaw env SecretRefs before falling back to the backend env key", async () => {
@@ -111,7 +123,7 @@ it("the actual SDK guard checks redirected hosts before issuing the next request
   expect(fetchImpl).toHaveBeenCalledTimes(1);
 });
 
-function registerTools() {
+function registerProviders() {
   const api = {
     config: {
       plugins: {
@@ -134,13 +146,11 @@ function registerTools() {
   return {
     search: api.registerWebSearchProvider.mock.calls[0][0].createTool({}),
     fetch: api.registerWebFetchProvider.mock.calls[0][0].createTool({}),
-    explicitSearch: api.registerTool.mock.calls[0][0],
-    explicitFetch: api.registerTool.mock.calls[1][0],
   };
 }
 
-it("propagates native year freshness through the search provider chain only", async () => {
-  const { search, explicitSearch } = registerTools();
+it("propagates native year freshness through the search provider chain", async () => {
+  const { search } = registerProviders();
   const hints: unknown[] = [];
   vi.stubGlobal(
     "fetch",
@@ -180,15 +190,52 @@ it("propagates native year freshness through the search provider chain only", as
     search.parameters.properties.freshness.anyOf.map(
       (item: { const: string }) => item.const,
     ),
-  ).toContain("year");
-  expect(
-    explicitSearch.parameters.properties.freshness.anyOf.map(
-      (item: { const: string }) => item.const,
-    ),
-  ).toEqual(["day", "week", "month", "any"]);
-  await expect(explicitSearch.execute("test", args)).rejects.toThrow(
-    "invalid_mode_or_freshness",
+  ).toEqual(["day", "week", "month", "year", "any"]);
+});
+
+it("forwards domain_filter and date_after/date_before through the search provider", async () => {
+  const { search } = registerProviders();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: string | URL) => {
+      const target = new URL(input);
+      if (!target.hostname.includes("searx")) return jsonResponse({}, 429);
+      expect(target.searchParams.get("q")).toBe(
+        "release site:example.com after:2026-01-01 before:2026-12-31",
+      );
+      return jsonResponse({
+        results: [
+          {
+            title: "In range",
+            url: "https://docs.example.com/release",
+            snippet: "Matched",
+            published_at: "2026-06-15",
+          },
+          {
+            title: "Wrong domain",
+            url: "https://other.org/release",
+            snippet: "Filtered",
+            published_at: "2026-06-15",
+          },
+        ],
+      });
+    }),
   );
+  const out = await search.execute({
+    query: "release",
+    domain_filter: ["WWW.EXAMPLE.COM"],
+    date_after: "2026-01-01",
+    date_before: "2026-12-31",
+  });
+  expect(out.results).toEqual([
+    {
+      title: "In range",
+      url: "https://docs.example.com/release",
+      snippet: "Matched",
+      published_at: "2026-06-15",
+      published: "2026-06-15",
+    },
+  ]);
 });
 
 const publicUrl = "https://93.184.215.14/article";
@@ -198,9 +245,9 @@ it.each([
   ["Verify you are human.", "captcha_blocked", "captcha_detected"],
   ["", "error", "ssrf_blocked"],
 ])(
-  "throws a reason-only native fetch error for %s and preserves explicit guidance",
+  "throws a reason-only native fetch error for %s",
   async (markdown, status, reason) => {
-    const { fetch, explicitFetch } = registerTools();
+    const { fetch } = registerProviders();
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => jsonResponse({ data: { markdown } })),
@@ -208,10 +255,6 @@ it.each([
     const args = markdown
       ? { url: publicUrl, mode: "render" }
       : { url: "http://127.0.0.1", mode: "render" };
-    const explicit = await explicitFetch.execute("test", args);
-    expect(explicit.details).toMatchObject({ status, reason });
-    if (markdown)
-      expect(explicit.details.next_action).toEqual(expect.any(String));
     await expect(fetch.execute(args)).rejects.toThrow(
       new Error(`search-mesh fetch failed: ${status} (${reason})`),
     );
@@ -219,7 +262,7 @@ it.each([
 );
 
 it("returns plain text from the native fetch provider when requested", async () => {
-  const { fetch } = registerTools();
+  const { fetch } = registerProviders();
   const markdown = "# Heading\n\nRead this [reference](https://example.com).";
   vi.stubGlobal(
     "fetch",
@@ -236,7 +279,7 @@ it("returns plain text from the native fetch provider when requested", async () 
 });
 
 it("uses the full native text budget after converting link-heavy Markdown", async () => {
-  const { fetch } = registerTools();
+  const { fetch } = registerProviders();
   const words = ["First", "Second", "Third", "Fourth"];
   const markdown = words
     .map((word) => `[${word}](https://example.com/${"a".repeat(500)})`)

@@ -8,8 +8,7 @@
   },
   "contracts": {
     "webSearchProviders": ["search-mesh"],
-    "webFetchProviders": ["search-mesh"],
-    "tools": ["search_mesh_search", "search_mesh_fetch"]
+    "webFetchProviders": ["search-mesh"]
   },
   "uiHints": {
     "geminiApiKey": {
