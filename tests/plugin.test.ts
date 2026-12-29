@@ -378,13 +378,14 @@ it("falls back to results shape when Gemini succeeds without a summary or when c
   expect("content" in mixedFiltered).toBe(false);
   expect("summary" in mixedFiltered).toBe(false);
 
-  // Citations + summary + footnote exceeding core's shared 20,000-char budget fall back to results
-  const longCitations = Array.from({ length: 10 }, (_, index) => ({
+  // Only the trailing footnote pushing over core's shared 20,000-char budget falls back to results
+  const footnoteBoundaryCitations = Array.from({ length: 10 }, (_, index) => ({
     web: {
       title: `Source ${index}`,
-      uri: `https://example.com/p/${index}/${"a".repeat(1_975)}`,
+      uri: `https://example.com/p/${index}/${"a".repeat(1_970)}`,
     },
   }));
+  // 10 * 1995 = 19,950 chars; raw summary (40 chars) fits under 20,000, but footnote pushes over
   vi.stubGlobal(
     "fetch",
     vi.fn(async () =>
@@ -392,21 +393,52 @@ it("falls back to results shape when Gemini succeeds without a summary or when c
         candidates: [
           {
             content: {
-              parts: [{ text: "Grounded summary that would be crowded out." }],
+              parts: [{ text: "Summary fits alone without the footnote." }],
             },
-            groundingMetadata: { groundingChunks: longCitations },
+            groundingMetadata: { groundingChunks: footnoteBoundaryCitations },
           },
         ],
       }),
     ),
   );
-  const budgetExceeded = await search.execute({
-    query: "gemini-budget-exceeded",
+  const footnoteExceeded = await search.execute({
+    query: "gemini-footnote-budget-exceeded",
     count: 10,
   });
-  expect(budgetExceeded.engine_used).toBe("gemini");
-  expect("content" in budgetExceeded).toBe(false);
-  expect(budgetExceeded.results).toHaveLength(10);
+  expect(footnoteExceeded.engine_used).toBe("gemini");
+  expect("content" in footnoteExceeded).toBe(false);
+  expect(footnoteExceeded.results).toHaveLength(10);
+
+  // Special-token sanitization expansion pushing over 20,000-char budget falls back to results
+  const tokenExpansionCitations = Array.from({ length: 10 }, (_, index) => ({
+    web: {
+      title: `Source ${index}`,
+      uri: `https://example.com/p/${index}/${"b".repeat(1_950)}`,
+    },
+  }));
+  // 10 * 1975 = 19,750 chars; raw summary + footnote < 20,000, but 10x "<s>" expands by ~220 chars
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      jsonResponse({
+        candidates: [
+          {
+            content: {
+              parts: [{ text: `${"<s>".repeat(10)} short text` }],
+            },
+            groundingMetadata: { groundingChunks: tokenExpansionCitations },
+          },
+        ],
+      }),
+    ),
+  );
+  const sanitizedExceeded = await search.execute({
+    query: "gemini-sanitized-budget-exceeded",
+    count: 10,
+  });
+  expect(sanitizedExceeded.engine_used).toBe("gemini");
+  expect("content" in sanitizedExceeded).toBe(false);
+  expect(sanitizedExceeded.results).toHaveLength(10);
 });
 
 it("falls back to results shape when Gemini fails", async () => {

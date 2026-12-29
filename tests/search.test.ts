@@ -809,6 +809,32 @@ describe("search routing", () => {
     expect(expandedDrop.results).toEqual([
       { title: sample.title, url: sample.url, snippet: "" },
     ]);
+
+    const overRawCapUrl = `https://example.com/page?utm_source=${"x".repeat(4_100)}`;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          candidates: [
+            {
+              content: { parts: [{ text: "Over raw cap summary." }] },
+              groundingMetadata: {
+                groundingChunks: [
+                  { web: { title: sample.title, uri: sample.url } },
+                  { web: { title: "Too Big Raw", uri: overRawCapUrl } },
+                ],
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    const rawCapDrop = await createSearch()({ query: "over-raw-cap" }, config);
+    expect(rawCapDrop.engine_used).toBe("gemini");
+    expect(rawCapDrop.summary).toBeUndefined();
+    expect(rawCapDrop.results).toEqual([
+      { title: sample.title, url: sample.url, snippet: "" },
+    ]);
   });
 
   it("silently ignores country and language on AnySearch without mutating the query", async () => {

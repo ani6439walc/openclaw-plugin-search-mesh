@@ -75,6 +75,15 @@ function formatTrace(trace: Trace): string {
   return trace.map((step) => `${step.engine}:${step.status}`).join(",");
 }
 
+function maxSanitizedContentLength(value: string): number {
+  let delimiterCount = 0;
+  for (let i = 0; i < value.length; i++) {
+    const ch = value.charCodeAt(i);
+    if (ch === 60 || ch === 91 || ch === 93) delimiterCount++;
+  }
+  return value.length + delimiterCount * 22;
+}
+
 function buildAnswerFootnote(trace: Trace, ignoredParams: string[]): string {
   const parts = [`engine=gemini`, `trace=${formatTrace(trace)}`];
   if (ignoredParams.length > 0) {
@@ -135,7 +144,10 @@ export default definePluginEntry({
               (total, row) => total + row.url.length,
               0,
             );
-            if (citationUrlChars + content.length <= MAX_ANSWER_OUTPUT_BUDGET) {
+            if (
+              citationUrlChars + maxSanitizedContentLength(content) <=
+              MAX_ANSWER_OUTPUT_BUDGET
+            ) {
               return {
                 engine_used: output.engine_used,
                 fallback_trace: output.fallback_trace,

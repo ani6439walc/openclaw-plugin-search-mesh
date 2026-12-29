@@ -62,6 +62,7 @@ export type SearchOutput = {
 };
 
 const MAX_DOMAIN_FILTERS = 20;
+const MAX_RAW_URL_LENGTH = 4_096;
 const MAX_URL_LENGTH = 2_048;
 export const MAX_ANSWER_OUTPUT_BUDGET = 20_000;
 const DOMAIN_PATTERN =
@@ -477,7 +478,7 @@ function normalize(
         ? (row.imageUrl ?? row.image_url ?? row.img_src ?? row.url ?? row.link)
         : (row.url ?? row.link),
     );
-    if (!url) {
+    if (!url || url.href.length > MAX_RAW_URL_LENGTH) {
       droppedAny = true;
       continue;
     }
