@@ -173,6 +173,7 @@ describe("search routing", () => {
     expect(await createSearch()({ query: "failure" }, keyless)).toEqual({
       engine_used: null,
       results: [],
+      ignored_params: [],
       fallback_trace: [
         { engine: "gemini", status: "missing_credential" },
         { engine: "anysearch", status: "missing_credential" },
@@ -491,7 +492,7 @@ describe("search routing", () => {
     ).rejects.toThrow("invalid_date");
   });
 
-  it("rejects inverted date ranges and conflicting freshness + date bounds", async () => {
+  it("rejects inverted date ranges", async () => {
     await expect(
       createSearch()(
         {
@@ -502,16 +503,144 @@ describe("search routing", () => {
         keyless,
       ),
     ).rejects.toThrow("invalid_date_range");
-    await expect(
-      createSearch()(
-        {
-          query: "test",
-          freshness: "week",
-          date_after: "2026-01-01",
-        },
-        keyless,
-      ),
-    ).rejects.toThrow("conflicting_time_filters");
+  });
+
+  it("prefers explicit date bounds over freshness and records freshness in ignored_params", async () => {
+    let seenUrl: URL | undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (raw: string | URL) => {
+        seenUrl = new URL(raw);
+        return jsonResponse({ results: [sample] });
+      }),
+    );
+    const out = await createSearch()(
+      {
+        query: "releases",
+        freshness: "week",
+        date_after: "2026-01-01",
+        date_before: "2026-03-31",
+      },
+      keyless,
+    );
+    expect(seenUrl?.searchParams.get("q")).toBe(
+      "releases after:2026-01-01 before:2026-03-31",
+    );
+    expect(seenUrl?.searchParams.get("time_range")).toBeNull();
+    expect(out.ignored_params).toEqual(["freshness"]);
+  });
+
+  it("forwards country and language (with search_lang fallback) per backend and silently ignores unsupported fields", async () => {
+    const seen: Record<string, unknown> = {};
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (raw: string | URL, init?: RequestInit) => {
+        const url = new URL(raw);
+        const body = requestBody(init);
+        if (url.hostname.includes("googleapis")) {
+          seen.geminiPrompt = body.contents[0].parts[0].text;
+          return jsonResponse({}, 429);
+        }
+        if (url.hostname === "api.anysearch.com") {
+          return mockMcp(init, (_name, args) => {
+            seen.anysearchQuery = args.query;
+            return { structuredContent: { results: [] } };
+          });
+        }
+        if (url.hostname === "api.firecrawl.dev") {
+          seen.firecrawlBody = body;
+          return jsonResponse({}, 429);
+        }
+        seen.searxngLanguage = url.searchParams.get("language");
+        seen.searxngCountry = url.searchParams.get("country");
+        return jsonResponse({ results: [sample] });
+      }),
+    );
+    const out = await createSearch()(
+      {
+        query: "openclaw",
+        country: "tw",
+        search_lang: "zh_Hant_tw",
+        ui_lang: "zh-TW",
+        max_tokens: 4000,
+        max_tokens_per_page: 1024,
+        custom_unknown: "ignored",
+      },
+      config,
+    );
+    expect(seen.geminiPrompt).toEqual(expect.stringContaining("country TW"));
+    expect(seen.geminiPrompt).toEqual(
+      expect.stringContaining("language zh-Hant-TW"),
+    );
+    expect(seen.anysearchQuery).toBe("openclaw");
+    expect(seen.firecrawlBody).toMatchObject({
+      query: "openclaw",
+      country: "TW",
+      lang: "zh",
+    });
+    expect(seen.searxngLanguage).toBe("zh-TW");
+    expect(seen.searxngCountry).toBeNull();
+    expect(out.engine_used).toBe("searxng");
+    expect(out.ignored_params).toEqual([
+      "country",
+      "custom_unknown",
+      "max_tokens",
+      "max_tokens_per_page",
+      "ui_lang",
+    ]);
+  });
+
+  it("silently ignores country and language on AnySearch without mutating the query", async () => {
+    let seenQuery = "";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (raw: string | URL, init?: RequestInit) => {
+        const url = new URL(raw);
+        if (url.hostname.includes("googleapis")) return jsonResponse({}, 429);
+        return mockMcp(init, (_name, args) => {
+          seenQuery = String(args.query);
+          return { structuredContent: { results: [sample] } };
+        });
+      }),
+    );
+    const out = await createSearch()(
+      {
+        query: "typescript",
+        country: "US",
+        language: "en-US",
+      },
+      config,
+    );
+    expect(out.engine_used).toBe("anysearch");
+    expect(seenQuery).toBe("typescript");
+    expect(out.ignored_params).toEqual(["country", "language"]);
+  });
+
+  it("silently ignores malformed country/language values and keys cache by country and language", async () => {
+    const mock = vi.fn(async () => jsonResponse({ results: [sample] }));
+    vi.stubGlobal("fetch", mock);
+    const search = createSearch();
+    const invalid = await search(
+      { query: "k", country: "INVALID", language: "bad lang!" },
+      keyless,
+    );
+    expect(invalid.ignored_params).toEqual(["country", "language"]);
+    expect(mock).toHaveBeenCalledTimes(1);
+
+    await search({ query: "k", country: "TW", language: "zh-TW" }, keyless);
+    expect(mock).toHaveBeenCalledTimes(2);
+    // Same effective search with extra ignored param hits cache and reports new ignored_params
+    const cachedHit = await search(
+      {
+        query: "k",
+        country: "TW",
+        language: "zh-TW",
+        ui_lang: "zh-TW",
+      },
+      keyless,
+    );
+    expect(mock).toHaveBeenCalledTimes(2);
+    expect(cachedHit.ignored_params).toEqual(["country", "ui_lang"]);
   });
 
   it("excludes valid pre-1970 historical dates while retaining undated rows", async () => {

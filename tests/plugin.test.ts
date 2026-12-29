@@ -35,6 +35,14 @@ it("registers credential-optional SDK providers without explicit tools", () => {
   expect(searchTool.parameters.properties.domain_filter).toBeDefined();
   expect(searchTool.parameters.properties.date_after).toBeDefined();
   expect(searchTool.parameters.properties.date_before).toBeDefined();
+  expect(searchTool.parameters.properties.country).toBeDefined();
+  expect(searchTool.parameters.properties.language).toBeDefined();
+  expect(searchTool.parameters.properties.search_lang).toBeDefined();
+  expect(searchTool.parameters.additionalProperties).toBe(true);
+  const fetchTool = api.registerWebFetchProvider.mock.calls[0][0].createTool(
+    {},
+  );
+  expect(fetchTool.parameters.properties.mode.default).toBe("render");
 });
 
 it.each(["discovery", "tool-discovery", "full"] as const)(
@@ -124,6 +132,7 @@ it("the actual SDK guard checks redirected hosts before issuing the next request
 });
 
 function registerProviders() {
+  const debug = vi.fn();
   const api = {
     config: {
       plugins: {
@@ -138,12 +147,14 @@ function registerProviders() {
         },
       },
     },
+    logger: { debug },
     registerTool: vi.fn(),
     registerWebFetchProvider: vi.fn(),
     registerWebSearchProvider: vi.fn(),
   };
   entry.register(api as unknown as OpenClawPluginApi);
   return {
+    debug,
     search: api.registerWebSearchProvider.mock.calls[0][0].createTool({}),
     fetch: api.registerWebFetchProvider.mock.calls[0][0].createTool({}),
   };
@@ -238,26 +249,137 @@ it("forwards domain_filter and date_after/date_before through the search provide
   ]);
 });
 
+it("returns OpenClaw answer shape ({ content, citations }) without results when Gemini yields a grounded summary", async () => {
+  const { search, debug } = registerProviders();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      jsonResponse({
+        candidates: [
+          {
+            content: { parts: [{ text: "Gemini grounded summary." }] },
+            groundingMetadata: {
+              groundingChunks: [
+                { web: { title: sample.title, uri: sample.url } },
+              ],
+            },
+          },
+        ],
+      }),
+    ),
+  );
+  const clean = await search.execute({ query: "answer-clean" });
+  expect(clean).toEqual({
+    engine_used: "gemini",
+    fallback_trace: [{ engine: "gemini", status: "ok" }],
+    content: "Gemini grounded summary.\n\n[engine=gemini | trace=gemini:ok]",
+    citations: [{ url: sample.url, title: sample.title }],
+  });
+  expect("results" in clean).toBe(false);
+  expect(debug).toHaveBeenCalledWith(
+    "search-mesh web_search: engine_used=gemini fallback_trace=gemini:ok ignored_params=none",
+  );
+
+  const withIgnored = await search.execute({
+    query: "answer-ignored",
+    ui_lang: "zh-TW",
+    max_tokens: 1000,
+    freshness: "week",
+    date_after: "2026-01-01",
+  });
+  expect(withIgnored).toEqual({
+    engine_used: "gemini",
+    fallback_trace: [{ engine: "gemini", status: "ok" }],
+    ignored_params: ["freshness", "max_tokens", "ui_lang"],
+    content:
+      "Gemini grounded summary.\n\n[engine=gemini | trace=gemini:ok | ignored=freshness,max_tokens,ui_lang]",
+    citations: [{ url: sample.url, title: sample.title }],
+  });
+  expect("results" in withIgnored).toBe(false);
+  expect(debug).toHaveBeenCalledWith(
+    "search-mesh web_search: engine_used=gemini fallback_trace=gemini:ok ignored_params=freshness,max_tokens,ui_lang",
+  );
+});
+
+it("falls back to results shape when Gemini has no summary or fails", async () => {
+  const { search, debug } = registerProviders();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: string | URL) => {
+      const target = new URL(input);
+      if (!target.hostname.includes("searx")) return jsonResponse({}, 429);
+      return jsonResponse({ results: [sample] });
+    }),
+  );
+  const out = await search.execute({
+    query: "fallback-results",
+    country: "TW",
+    ui_lang: "zh-TW",
+  });
+  expect(out).toMatchObject({
+    engine_used: "searxng",
+    ignored_params: ["country", "ui_lang"],
+    results: [sample],
+  });
+  expect("content" in out).toBe(false);
+  expect(debug).toHaveBeenCalledWith(
+    expect.stringContaining("engine_used=searxng"),
+  );
+  expect(debug).toHaveBeenCalledWith(
+    expect.stringContaining("ignored_params=country,ui_lang"),
+  );
+});
+
 const publicUrl = "https://93.184.215.14/article";
 
+it("defaults web_fetch provider to render mode (skipping direct HTTP)", async () => {
+  const { fetch } = registerProviders();
+  const calls: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: string | URL) => {
+      calls.push(String(input));
+      return jsonResponse({
+        data: { markdown: "Extracted via Firecrawl render fallback." },
+      });
+    }),
+  );
+  const out = await fetch.execute({ url: publicUrl });
+  expect(out).toMatchObject({
+    status: 200,
+    extractor: "firecrawl",
+    fallback_trace: [{ engine: "firecrawl", status: "ok" }],
+  });
+  expect(calls).toEqual(["https://api.firecrawl.dev/v2/scrape"]);
+});
+
 it.each([
-  ["Please sign in to continue.", "auth_required", "login_wall_detected"],
-  ["Verify you are human.", "captcha_blocked", "captcha_detected"],
-  ["", "error", "ssrf_blocked"],
+  [
+    "Please sign in to continue.",
+    "auth_required",
+    "login_wall_detected",
+    "Retry with the browser tool (profile=openclaw) using the user's logged-in session.",
+  ],
+  [
+    "Verify you are human.",
+    "captcha_blocked",
+    "captcha_detected",
+    "Stop and report the CAPTCHA block to the user; do not attempt to bypass.",
+  ],
+  ["", "error", "ssrf_blocked", ""],
 ])(
-  "throws a reason-only native fetch error for %s",
-  async (markdown, status, reason) => {
+  "throws a native fetch error with next_action when present for %s",
+  async (markdown, status, reason, nextAction) => {
     const { fetch } = registerProviders();
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => jsonResponse({ data: { markdown } })),
     );
-    const args = markdown
-      ? { url: publicUrl, mode: "render" }
-      : { url: "http://127.0.0.1", mode: "render" };
-    await expect(fetch.execute(args)).rejects.toThrow(
-      new Error(`search-mesh fetch failed: ${status} (${reason})`),
-    );
+    const args = markdown ? { url: publicUrl } : { url: "http://127.0.0.1" };
+    const expected = nextAction
+      ? `search-mesh fetch failed: ${status} (${reason}) — ${nextAction}`
+      : `search-mesh fetch failed: ${status} (${reason})`;
+    await expect(fetch.execute(args)).rejects.toThrow(new Error(expected));
   },
 );
 
