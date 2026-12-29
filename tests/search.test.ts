@@ -651,6 +651,101 @@ describe("search routing", () => {
     expect(out.summary).toBeUndefined();
   });
 
+  it("drops Gemini summary when an unfiltered response drops an invalid or >2048-char citation URL, and falls back if none remain", async () => {
+    const overlongUrl = `https://example.com/${"a".repeat(2_040)}`;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: "Summary with an invalid citation." }],
+              },
+              groundingMetadata: {
+                groundingChunks: [
+                  { web: { title: sample.title, uri: sample.url } },
+                  { web: { title: "Invalid", uri: "not-a-url" } },
+                ],
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    const invalidDrop = await createSearch()(
+      { query: "unfiltered-bad" },
+      config,
+    );
+    expect(invalidDrop.engine_used).toBe("gemini");
+    expect(invalidDrop.summary).toBeUndefined();
+    expect(invalidDrop.results).toEqual([
+      { title: sample.title, url: sample.url, snippet: "" },
+    ]);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: "Summary with an overlong citation." }],
+              },
+              groundingMetadata: {
+                groundingChunks: [
+                  { web: { title: sample.title, uri: sample.url } },
+                  { web: { title: "Too Long", uri: overlongUrl } },
+                ],
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    const overlongDrop = await createSearch()(
+      { query: "unfiltered-overlong" },
+      config,
+    );
+    expect(overlongDrop.engine_used).toBe("gemini");
+    expect(overlongDrop.summary).toBeUndefined();
+    expect(overlongDrop.results).toEqual([
+      { title: sample.title, url: sample.url, snippet: "" },
+    ]);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (raw: string | URL) => {
+        const url = new URL(raw);
+        if (url.hostname.includes("googleapis")) {
+          return jsonResponse({
+            candidates: [
+              {
+                content: { parts: [{ text: "Only overlong citation." }] },
+                groundingMetadata: {
+                  groundingChunks: [
+                    { web: { title: "Too Long", uri: overlongUrl } },
+                  ],
+                },
+              },
+            ],
+          });
+        }
+        if (!url.hostname.includes("searx")) return jsonResponse({}, 429);
+        return jsonResponse({ results: [sample] });
+      }),
+    );
+    const allOverlongFallback = await createSearch()(
+      { query: "all-overlong" },
+      config,
+    );
+    expect(allOverlongFallback.engine_used).toBe("searxng");
+    expect(allOverlongFallback.fallback_trace[0]).toEqual({
+      engine: "gemini",
+      status: "empty_results",
+    });
+  });
+
   it("silently ignores country and language on AnySearch without mutating the query", async () => {
     let seenQuery = "";
     vi.stubGlobal(

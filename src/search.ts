@@ -62,6 +62,8 @@ export type SearchOutput = {
 };
 
 const MAX_DOMAIN_FILTERS = 20;
+const MAX_URL_LENGTH = 2_048;
+const MAX_CITATION_URL_BUDGET = 20_000;
 const DOMAIN_PATTERN =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 const IPV4_PATTERN = /^\d+(?:\.\d+){3}$/;
@@ -463,11 +465,11 @@ async function searxng(
 function normalize(
   input: unknown[],
   search: Search,
-): { results: Result[]; filteredOut: boolean } {
+): { results: Result[]; droppedAny: boolean } {
   const { count, mode, domainFilter, dateAfter, dateBefore } = search;
   const result: Result[] = [];
   const seen = new Set<string>();
-  let filteredOut = false;
+  let droppedAny = false;
   for (const item of input) {
     const row = record(item);
     const url = httpUrl(
@@ -475,15 +477,15 @@ function normalize(
         ? (row.imageUrl ?? row.image_url ?? row.img_src ?? row.url ?? row.link)
         : (row.url ?? row.link),
     );
-    if (!url || url.href.length > 4096) {
-      if (domainFilter?.length || dateAfter || dateBefore) filteredOut = true;
+    if (!url || url.href.length > MAX_URL_LENGTH) {
+      droppedAny = true;
       continue;
     }
     if (
       domainFilter?.length &&
       !hostMatchesDomainFilter(url.hostname, domainFilter)
     ) {
-      filteredOut = true;
+      droppedAny = true;
       continue;
     }
     const published = text(
@@ -493,11 +495,11 @@ function normalize(
       const publishedDate = extractPublishedIsoDate(published);
       if (publishedDate) {
         if (dateAfter && publishedDate < dateAfter) {
-          filteredOut = true;
+          droppedAny = true;
           continue;
         }
         if (dateBefore && publishedDate > dateBefore) {
-          filteredOut = true;
+          droppedAny = true;
           continue;
         }
       }
@@ -526,7 +528,7 @@ function normalize(
         : {}),
     });
   }
-  return { results: result, filteredOut };
+  return { results: result, droppedAny };
 }
 
 function engineIgnoredParams(
@@ -690,11 +692,19 @@ export function createSearch() {
       const signal = deadline(limits[engine], chain);
       try {
         const payload = await abortable(signal, () => engines[engine](signal));
-        const { results, filteredOut } = normalize(payload.results, search);
+        const { results, droppedAny } = normalize(payload.results, search);
         if (!results.length) throw new Failure("empty_results");
         fallback_trace.push({ engine, status: "ok" });
         const rawSummary = "summary" in payload ? text(payload.summary) : "";
-        const summary = engine === "gemini" && filteredOut ? "" : rawSummary;
+        const citationUrlChars = results.reduce(
+          (total, row) => total + row.url.length,
+          0,
+        );
+        const canKeepSummary =
+          engine === "gemini" &&
+          !droppedAny &&
+          citationUrlChars <= MAX_CITATION_URL_BUDGET;
+        const summary = canKeepSummary ? rawSummary : "";
         const ignored_params = mergeIgnored(
           baseIgnored,
           engineIgnoredParams(engine, search, languageSourceKey),
