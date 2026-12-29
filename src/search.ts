@@ -81,6 +81,11 @@ const KNOWN_SEARCH_ARGS = new Set([
   "language",
   "search_lang",
 ]);
+const KNOWN_IGNORED_SEARCH_ARGS = new Set([
+  "ui_lang",
+  "max_tokens",
+  "max_tokens_per_page",
+]);
 
 function normalizeCountry(value: unknown): string | undefined {
   const raw = text(value);
@@ -451,15 +456,18 @@ async function searxng(
   else url.searchParams.delete("time_range");
   if (search.language)
     url.searchParams.set("language", toSearxngLanguage(search.language));
-  else url.searchParams.delete("language");
   const response = await json(await request(url, { signal }));
   return { results: rows(response.results) };
 }
 
-function normalize(input: unknown[], search: Search): Result[] {
+function normalize(
+  input: unknown[],
+  search: Search,
+): { results: Result[]; filteredOut: boolean } {
   const { count, mode, domainFilter, dateAfter, dateBefore } = search;
   const result: Result[] = [];
   const seen = new Set<string>();
+  let filteredOut = false;
   for (const item of input) {
     const row = record(item);
     const url = httpUrl(
@@ -467,11 +475,15 @@ function normalize(input: unknown[], search: Search): Result[] {
         ? (row.imageUrl ?? row.image_url ?? row.img_src ?? row.url ?? row.link)
         : (row.url ?? row.link),
     );
-    if (!url || url.href.length > 4096) continue;
+    if (!url || url.href.length > 4096) {
+      if (domainFilter?.length || dateAfter || dateBefore) filteredOut = true;
+      continue;
+    }
     if (
       domainFilter?.length &&
       !hostMatchesDomainFilter(url.hostname, domainFilter)
     ) {
+      filteredOut = true;
       continue;
     }
     const published = text(
@@ -480,8 +492,14 @@ function normalize(input: unknown[], search: Search): Result[] {
     if ((dateAfter || dateBefore) && published) {
       const publishedDate = extractPublishedIsoDate(published);
       if (publishedDate) {
-        if (dateAfter && publishedDate < dateAfter) continue;
-        if (dateBefore && publishedDate > dateBefore) continue;
+        if (dateAfter && publishedDate < dateAfter) {
+          filteredOut = true;
+          continue;
+        }
+        if (dateBefore && publishedDate > dateBefore) {
+          filteredOut = true;
+          continue;
+        }
       }
     }
     url.hash = "";
@@ -493,6 +511,7 @@ function normalize(input: unknown[], search: Search): Result[] {
     canonical.pathname = canonical.pathname.replace(/\/+$/, "") || "/";
     if (seen.has(canonical.href)) continue;
     seen.add(canonical.href);
+    if (result.length === count) continue;
     const title = (text(row.title) || url.hostname).slice(0, 512);
     const snippet = text(row.snippet ?? row.description ?? row.content).slice(
       0,
@@ -506,9 +525,8 @@ function normalize(input: unknown[], search: Search): Result[] {
         ? { published_at: published }
         : {}),
     });
-    if (result.length === count) break;
   }
-  return result;
+  return { results: result, filteredOut };
 }
 
 function engineIgnoredParams(
@@ -562,10 +580,17 @@ export function createSearch() {
     }
 
     const baseIgnored: string[] = [];
+    let unknownCount = 0;
     for (const [key, value] of Object.entries(args)) {
-      if (value !== undefined && !KNOWN_SEARCH_ARGS.has(key)) {
+      if (value === undefined || KNOWN_SEARCH_ARGS.has(key)) continue;
+      if (KNOWN_IGNORED_SEARCH_ARGS.has(key)) {
         baseIgnored.push(key);
+      } else {
+        unknownCount++;
       }
+    }
+    if (unknownCount > 0) {
+      baseIgnored.push(`unknown:${unknownCount}`);
     }
 
     let freshness: Freshness = rawFreshness;
@@ -665,10 +690,11 @@ export function createSearch() {
       const signal = deadline(limits[engine], chain);
       try {
         const payload = await abortable(signal, () => engines[engine](signal));
-        const results = normalize(payload.results, search);
+        const { results, filteredOut } = normalize(payload.results, search);
         if (!results.length) throw new Failure("empty_results");
         fallback_trace.push({ engine, status: "ok" });
-        const summary = "summary" in payload ? text(payload.summary) : "";
+        const rawSummary = "summary" in payload ? text(payload.summary) : "";
+        const summary = engine === "gemini" && filteredOut ? "" : rawSummary;
         const ignored_params = mergeIgnored(
           baseIgnored,
           engineIgnoredParams(engine, search, languageSourceKey),
@@ -682,7 +708,7 @@ export function createSearch() {
         };
         cache.set(key, {
           until: Date.now() + 900_000,
-          output: structuredClone(output),
+          output: structuredClone({ ...output, ignored_params: [] }),
         });
         if (cache.size > 256) cache.delete(cache.keys().next().value!);
         return output;

@@ -286,22 +286,100 @@ it("returns OpenClaw answer shape ({ content, citations }) without results when 
     max_tokens: 1000,
     freshness: "week",
     date_after: "2026-01-01",
+    "secret_key\ninjected": "sensitive",
+    extra_custom: 42,
   });
   expect(withIgnored).toEqual({
     engine_used: "gemini",
     fallback_trace: [{ engine: "gemini", status: "ok" }],
-    ignored_params: ["freshness", "max_tokens", "ui_lang"],
+    ignored_params: ["freshness", "max_tokens", "ui_lang", "unknown:2"],
     content:
-      "Gemini grounded summary.\n\n[engine=gemini | trace=gemini:ok | ignored=freshness,max_tokens,ui_lang]",
+      "Gemini grounded summary.\n\n[engine=gemini | trace=gemini:ok | ignored=freshness,max_tokens,ui_lang,unknown:2]",
     citations: [{ url: sample.url, title: sample.title }],
   });
   expect("results" in withIgnored).toBe(false);
+  expect(withIgnored.content).not.toContain("secret_key");
+  expect(withIgnored.content).not.toContain("extra_custom");
   expect(debug).toHaveBeenCalledWith(
-    "search-mesh web_search: engine_used=gemini fallback_trace=gemini:ok ignored_params=freshness,max_tokens,ui_lang",
+    "search-mesh web_search: engine_used=gemini fallback_trace=gemini:ok ignored_params=freshness,max_tokens,ui_lang,unknown:2",
   );
+  // Cache hit with different unknown key must not leak prior or new raw key names
+  const cachedClean = await search.execute({
+    query: "answer-ignored",
+    date_after: "2026-01-01",
+  });
+  expect(cachedClean).toEqual({
+    engine_used: "gemini",
+    fallback_trace: [{ engine: "gemini", status: "ok" }],
+    content: "Gemini grounded summary.\n\n[engine=gemini | trace=gemini:ok]",
+    citations: [{ url: sample.url, title: sample.title }],
+  });
 });
 
-it("falls back to results shape when Gemini has no summary or fails", async () => {
+it("falls back to results shape when Gemini succeeds without a summary or when citations are excluded by filters", async () => {
+  const { search } = registerProviders();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      jsonResponse({
+        candidates: [
+          {
+            content: { parts: [] },
+            groundingMetadata: {
+              groundingChunks: [
+                { web: { title: sample.title, uri: sample.url } },
+              ],
+            },
+          },
+        ],
+      }),
+    ),
+  );
+  const noSummary = await search.execute({ query: "gemini-no-summary" });
+  expect(noSummary).toMatchObject({
+    engine_used: "gemini",
+    results: [{ title: sample.title, url: sample.url, snippet: "" }],
+  });
+  expect("content" in noSummary).toBe(false);
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      jsonResponse({
+        candidates: [
+          {
+            content: {
+              parts: [{ text: "Summary mixing allowed and excluded sources." }],
+            },
+            groundingMetadata: {
+              groundingChunks: [
+                { web: { title: sample.title, uri: sample.url } },
+                {
+                  web: {
+                    title: "Excluded",
+                    uri: "https://other.org/secret",
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    ),
+  );
+  const mixedFiltered = await search.execute({
+    query: "gemini-mixed-filter",
+    domain_filter: ["example.com"],
+  });
+  expect(mixedFiltered).toMatchObject({
+    engine_used: "gemini",
+    results: [{ title: sample.title, url: sample.url, snippet: "" }],
+  });
+  expect("content" in mixedFiltered).toBe(false);
+  expect("summary" in mixedFiltered).toBe(false);
+});
+
+it("falls back to results shape when Gemini fails", async () => {
   const { search, debug } = registerProviders();
   vi.stubGlobal(
     "fetch",

@@ -583,11 +583,72 @@ describe("search routing", () => {
     expect(out.engine_used).toBe("searxng");
     expect(out.ignored_params).toEqual([
       "country",
-      "custom_unknown",
       "max_tokens",
       "max_tokens_per_page",
       "ui_lang",
+      "unknown:1",
     ]);
+  });
+
+  it("preserves operator-configured SearXNG default language unless overridden by a valid language", async () => {
+    const seenLanguages: (string | null)[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (raw: string | URL) => {
+        seenLanguages.push(new URL(raw).searchParams.get("language"));
+        return jsonResponse({ results: [sample] });
+      }),
+    );
+    const customSearx = {
+      ...keyless,
+      searxngUrl: "https://searx.example/search?format=json&language=en",
+    };
+    const search = createSearch();
+    await search({ query: "q-default" }, customSearx);
+    const invalidOut = await search(
+      { query: "q-invalid", language: "not a valid lang!" },
+      customSearx,
+    );
+    await search({ query: "q-override", language: "zh-TW" }, customSearx);
+    expect(seenLanguages).toEqual(["en", "en", "zh-TW"]);
+    expect(invalidOut.ignored_params).toEqual(["language"]);
+  });
+
+  it("drops Gemini summary when any grounding citation is excluded by domain_filter", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: "Summary referencing excluded domain." }],
+              },
+              groundingMetadata: {
+                groundingChunks: [
+                  { web: { title: sample.title, uri: sample.url } },
+                  {
+                    web: {
+                      title: "Excluded",
+                      uri: "https://excluded.org/page",
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    const out = await createSearch()(
+      { query: "mixed", domain_filter: ["example.com"] },
+      config,
+    );
+    expect(out.engine_used).toBe("gemini");
+    expect(out.results).toEqual([
+      { title: sample.title, url: sample.url, snippet: "" },
+    ]);
+    expect(out.summary).toBeUndefined();
   });
 
   it("silently ignores country and language on AnySearch without mutating the query", async () => {
@@ -616,7 +677,7 @@ describe("search routing", () => {
     expect(out.ignored_params).toEqual(["country", "language"]);
   });
 
-  it("silently ignores malformed country/language values and keys cache by country and language", async () => {
+  it("silently ignores malformed country/language values and keys cache independently by country and language", async () => {
     const mock = vi.fn(async () => jsonResponse({ results: [sample] }));
     vi.stubGlobal("fetch", mock);
     const search = createSearch();
@@ -627,20 +688,31 @@ describe("search routing", () => {
     expect(invalid.ignored_params).toEqual(["country", "language"]);
     expect(mock).toHaveBeenCalledTimes(1);
 
-    await search({ query: "k", country: "TW", language: "zh-TW" }, keyless);
+    await search({ query: "k", country: "TW" }, keyless);
     expect(mock).toHaveBeenCalledTimes(2);
-    // Same effective search with extra ignored param hits cache and reports new ignored_params
+    await search({ query: "k", country: "JP" }, keyless);
+    expect(mock).toHaveBeenCalledTimes(3);
+    await search({ query: "k", country: "TW", language: "zh-TW" }, keyless);
+    expect(mock).toHaveBeenCalledTimes(4);
+    await search({ query: "k", country: "TW", language: "en-US" }, keyless);
+    expect(mock).toHaveBeenCalledTimes(5);
+    // Same effective search with extra ignored param hits cache and reports new sanitized ignored_params
     const cachedHit = await search(
       {
         query: "k",
         country: "TW",
         language: "zh-TW",
         ui_lang: "zh-TW",
+        "raw_secret\nkey": "x",
       },
       keyless,
     );
-    expect(mock).toHaveBeenCalledTimes(2);
-    expect(cachedHit.ignored_params).toEqual(["country", "ui_lang"]);
+    expect(mock).toHaveBeenCalledTimes(5);
+    expect(cachedHit.ignored_params).toEqual([
+      "country",
+      "ui_lang",
+      "unknown:1",
+    ]);
   });
 
   it("excludes valid pre-1970 historical dates while retaining undated rows", async () => {
