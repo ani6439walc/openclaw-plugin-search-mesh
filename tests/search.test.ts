@@ -462,7 +462,12 @@ describe("search routing", () => {
     ["javascript:alert(1)"],
     ["https://user:pass@example.com"],
     ["https://example.com:8080"],
+    ["https://example.com:443"],
+    ["http://example.com:80"],
     ["https://example.com/path"],
+    ["https://example.com/.."],
+    ["https://example.com/."],
+    ["https://example.com/foo/.."],
     ["example.com/path"],
     Array.from({ length: 21 }, (_, i) => `d${i}.example.com`),
   ])("rejects invalid domain_filter: %j", async (domain_filter) => {
@@ -509,6 +514,40 @@ describe("search routing", () => {
     ).rejects.toThrow("conflicting_time_filters");
   });
 
+  it("excludes valid pre-1970 historical dates while retaining undated rows", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          results: [
+            {
+              title: "Apollo 11",
+              url: "https://example.com/apollo-11",
+              snippet: "Historical",
+              published_at: "1969-07-20",
+            },
+            {
+              title: "Undated Article",
+              url: "https://example.com/undated",
+              snippet: "No date",
+            },
+          ],
+        }),
+      ),
+    );
+    const out = await createSearch()(
+      { query: "moon", date_after: "2026-01-01" },
+      keyless,
+    );
+    expect(out.results).toEqual([
+      {
+        title: "Undated Article",
+        url: "https://example.com/undated",
+        snippet: "No date",
+      },
+    ]);
+  });
+
   it("keys the LRU cache by domain_filter and date bounds", async () => {
     const mock = vi.fn(async () => jsonResponse({ results: [sample] }));
     vi.stubGlobal("fetch", mock);
@@ -519,6 +558,8 @@ describe("search routing", () => {
       keyless,
     );
     expect(mock).toHaveBeenCalledTimes(1);
+    await search({ query: "k", domain_filter: ["other.example.com"] }, keyless);
+    expect(mock).toHaveBeenCalledTimes(2);
     await search(
       {
         query: "k",
@@ -527,6 +568,26 @@ describe("search routing", () => {
       },
       keyless,
     );
-    expect(mock).toHaveBeenCalledTimes(2);
+    expect(mock).toHaveBeenCalledTimes(3);
+    await search(
+      {
+        query: "k",
+        domain_filter: ["example.com"],
+        date_after: "2026-01-01",
+        date_before: "2026-06-30",
+      },
+      keyless,
+    );
+    expect(mock).toHaveBeenCalledTimes(4);
+    await search(
+      {
+        query: "k",
+        domain_filter: ["example.com"],
+        date_after: "2026-01-01",
+        date_before: "2026-07-31",
+      },
+      keyless,
+    );
+    expect(mock).toHaveBeenCalledTimes(5);
   });
 });

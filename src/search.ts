@@ -64,6 +64,8 @@ const DOMAIN_PATTERN =
 const IPV4_PATTERN = /^\d+(?:\.\d+){3}$/;
 const ISO_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 
+const ORIGIN_PATTERN = /^https?:\/\/([^/?#:@]+)\/*$/i;
+
 function normalizeDomainEntry(raw: unknown): string {
   if (typeof raw !== "string") throw new Failure("invalid_domain_filter");
   const trimmed = raw.trim();
@@ -72,6 +74,10 @@ function normalizeDomainEntry(raw: unknown): string {
   }
   let host: string;
   if (trimmed.includes("://")) {
+    const originMatch = ORIGIN_PATTERN.exec(trimmed);
+    if (!originMatch) {
+      throw new Failure("invalid_domain_filter");
+    }
     const parsed = URL.parse(trimmed);
     if (
       !parsed ||
@@ -121,25 +127,34 @@ function parseDomainFilter(value: unknown): string[] | undefined {
   return normalized.length ? normalized : undefined;
 }
 
-function parseIsoDate(value: unknown): string | undefined {
-  if (value === undefined) return undefined;
-  if (typeof value !== "string") throw new Failure("invalid_date");
-  const trimmed = value.trim();
-  const match = ISO_DATE_PATTERN.exec(trimmed);
-  if (!match) throw new Failure("invalid_date");
+function parseCalendarIsoDate(raw: string): string | undefined {
+  const match = ISO_DATE_PATTERN.exec(raw);
+  if (!match) return undefined;
   const year = Number(match[1]);
   const month = Number(match[2]);
   const day = Number(match[3]);
-  if (year < 1970 || year > 9999) throw new Failure("invalid_date");
-  const date = new Date(Date.UTC(year, month - 1, day));
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(0, 0, 0, 0);
   if (
     date.getUTCFullYear() !== year ||
     date.getUTCMonth() !== month - 1 ||
     date.getUTCDate() !== day
   ) {
-    throw new Failure("invalid_date");
+    return undefined;
   }
-  return trimmed;
+  return raw;
+}
+
+function parseIsoDate(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") throw new Failure("invalid_date");
+  const trimmed = value.trim();
+  const valid = parseCalendarIsoDate(trimmed);
+  if (!valid) throw new Failure("invalid_date");
+  const year = Number(valid.slice(0, 4));
+  if (year < 1970 || year > 9999) throw new Failure("invalid_date");
+  return valid;
 }
 
 function isoDateExclusiveEnd(isoDate: string): string {
@@ -185,11 +200,7 @@ function extractPublishedIsoDate(published: string): string | undefined {
   if (!trimmed) return undefined;
   const isoPrefix = /^(\d{4}-\d{2}-\d{2})(?:$|[T\s])/.exec(trimmed);
   if (isoPrefix) {
-    try {
-      return parseIsoDate(isoPrefix[1]);
-    } catch {
-      return undefined;
-    }
+    return parseCalendarIsoDate(isoPrefix[1]);
   }
   const timestamp = Date.parse(trimmed);
   if (!Number.isFinite(timestamp)) return undefined;
@@ -432,13 +443,12 @@ export function createSearch() {
     args: Record<string, unknown>,
     settings: Settings,
     parent?: AbortSignal,
-    freshnessValues: readonly Freshness[] = freshnessOptions,
   ): Promise<SearchOutput> => {
     parent?.throwIfAborted();
     const query = text(args.query);
     if (!query) throw new Failure("missing_query");
     const mode = choice(args.mode, searchModes, "general");
-    const freshness = choice(args.freshness, freshnessValues, "any");
+    const freshness = choice(args.freshness, freshnessOptions, "any");
     const count = positiveInt(args.count, 5, 10);
     const domainFilter = parseDomainFilter(args.domain_filter);
     const dateAfter = parseIsoDate(args.date_after);
