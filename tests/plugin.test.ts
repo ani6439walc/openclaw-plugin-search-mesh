@@ -131,15 +131,37 @@ it("the actual SDK guard checks redirected hosts before issuing the next request
   expect(fetchImpl).toHaveBeenCalledTimes(1);
 });
 
-function registerProviders() {
+function registerProviders(options?: {
+  decisions?: Record<string, unknown>;
+  getSessionMessages?: ReturnType<typeof vi.fn>;
+  llm?: { complete: ReturnType<typeof vi.fn> };
+  searchProvider?: string | null;
+}) {
   const debug = vi.fn();
+  const hooks = new Map<
+    string,
+    { handler: (...args: any[]) => any; opts?: Record<string, unknown> }
+  >();
+  const searchProvider =
+    options?.searchProvider === undefined
+      ? "search-mesh"
+      : options.searchProvider;
   const api = {
     config: {
+      tools: {
+        web: {
+          search: {
+            enabled: true,
+            ...(searchProvider ? { provider: searchProvider } : {}),
+          },
+        },
+      },
       plugins: {
         entries: {
           "search-mesh": {
             config: {
               geminiApiKey: "fake-provider-key",
+              braveApiKey: "fake-provider-key",
               anySearchApiKey: "fake-provider-key",
               firecrawlApiKey: "fake-provider-key",
             },
@@ -148,13 +170,25 @@ function registerProviders() {
       },
     },
     logger: { debug },
+    runtime: {
+      ...(options?.decisions ? { decisions: options.decisions } : {}),
+      ...(options?.llm ? { llm: options.llm } : {}),
+      ...(options?.getSessionMessages
+        ? { subagent: { getSessionMessages: options.getSessionMessages } }
+        : {}),
+    },
+    on: vi.fn((name: string, handler: (...args: any[]) => any, opts?: any) => {
+      hooks.set(name, { handler, opts });
+    }),
     registerTool: vi.fn(),
     registerWebFetchProvider: vi.fn(),
     registerWebSearchProvider: vi.fn(),
   };
   entry.register(api as unknown as OpenClawPluginApi);
   return {
+    api,
     debug,
+    hooks,
     search: api.registerWebSearchProvider.mock.calls[0][0].createTool({}),
     fetch: api.registerWebFetchProvider.mock.calls[0][0].createTool({}),
   };
@@ -167,16 +201,18 @@ it("propagates native year freshness through the search provider chain", async (
     "fetch",
     vi.fn(async (input: string | URL, init?: RequestInit) => {
       const target = new URL(input);
-      const body = requestBody(init);
+      const body = init?.body ? requestBody(init) : {};
       if (target.hostname.endsWith("googleapis.com")) {
         hints.push(body.contents[0].parts[0].text);
         return jsonResponse({}, 429);
       }
+      if (target.hostname === "api.search.brave.com") {
+        hints.push(target.searchParams.get("freshness"));
+        return jsonResponse({}, 429);
+      }
       if (target.hostname === "api.anysearch.com") {
-        return mockMcp(init, (_name, args) => {
-          hints.push(args.query);
-          return { structuredContent: { results: [] } };
-        });
+        hints.push(body.query);
+        return jsonResponse({ code: 0, data: { results: [] } });
       }
       if (target.hostname === "api.firecrawl.dev") {
         hints.push(body.tbs);
@@ -186,14 +222,15 @@ it("propagates native year freshness through the search provider chain", async (
       return jsonResponse({ results: [sample] });
     }),
   );
-  const args = { query: "research", freshness: "year" };
+  const args = { query: "research", mode: "general", freshness: "year" };
   expect(await search.execute(args)).toMatchObject({
     engine_used: "searxng",
     results: [sample],
   });
   expect(hints).toEqual([
     expect.stringContaining("past year"),
-    "research (published in the past year)",
+    "py",
+    "research",
     "qdr:y",
     "year",
   ]);
@@ -211,9 +248,7 @@ it("forwards domain_filter and date_after/date_before through the search provide
     vi.fn(async (input: string | URL) => {
       const target = new URL(input);
       if (!target.hostname.includes("searx")) return jsonResponse({}, 429);
-      expect(target.searchParams.get("q")).toBe(
-        "release site:example.com after:2026-01-01 before:2026-12-31",
-      );
+      expect(target.searchParams.get("q")).toBe("release site:example.com");
       return jsonResponse({
         results: [
           {
@@ -234,6 +269,7 @@ it("forwards domain_filter and date_after/date_before through the search provide
   );
   const out = await search.execute({
     query: "release",
+    mode: "general",
     domain_filter: ["WWW.EXAMPLE.COM"],
     date_after: "2026-01-01",
     date_before: "2026-12-31",
@@ -269,15 +305,20 @@ it("returns OpenClaw answer shape ({ content, citations }) without results when 
     ),
   );
   const clean = await search.execute({ query: "answer-clean" });
-  expect(clean).toEqual({
+  expect(clean).toMatchObject({
     engine_used: "gemini",
+    mode_used: "general",
     fallback_trace: [{ engine: "gemini", status: "ok" }],
-    content: "Gemini grounded summary.\n\n[engine=gemini | trace=gemini:ok]",
     citations: [{ url: sample.url, title: sample.title }],
   });
+  expect(clean.content).toMatch(
+    /^Gemini grounded summary\.\n\n\[mode=general\(fallback:no_decisions_runtime\) \| engine=gemini \| synth=native \| trace=gemini:ok \| sources=1 \| took=\d+ms\]$/,
+  );
   expect("results" in clean).toBe(false);
   expect(debug).toHaveBeenCalledWith(
-    "search-mesh web_search: engine_used=gemini fallback_trace=gemini:ok ignored_params=none",
+    expect.stringContaining(
+      "engine_used=gemini synth=native fallback_trace=gemini:ok ignored_params=none",
+    ),
   );
 
   const withIgnored = await search.execute({
@@ -289,31 +330,195 @@ it("returns OpenClaw answer shape ({ content, citations }) without results when 
     "secret_key\ninjected": "sensitive",
     extra_custom: 42,
   });
-  expect(withIgnored).toEqual({
+  expect(withIgnored).toMatchObject({
     engine_used: "gemini",
+    mode_used: "general",
     fallback_trace: [{ engine: "gemini", status: "ok" }],
     ignored_params: ["freshness", "max_tokens", "ui_lang", "unknown:2"],
-    content:
-      "Gemini grounded summary.\n\n[engine=gemini | trace=gemini:ok | ignored=freshness,max_tokens,ui_lang,unknown:2]",
     citations: [{ url: sample.url, title: sample.title }],
   });
+  expect(withIgnored.content).toMatch(
+    /^Gemini grounded summary\.\n\n\[mode=general\(fallback:no_decisions_runtime\) \| engine=gemini \| synth=native \| trace=gemini:ok \| sources=1 \| took=\d+ms \| ignored=freshness,max_tokens,ui_lang,unknown:2\]$/,
+  );
   expect("results" in withIgnored).toBe(false);
   expect(withIgnored.content).not.toContain("secret_key");
   expect(withIgnored.content).not.toContain("extra_custom");
   expect(debug).toHaveBeenCalledWith(
-    "search-mesh web_search: engine_used=gemini fallback_trace=gemini:ok ignored_params=freshness,max_tokens,ui_lang,unknown:2",
+    expect.stringContaining(
+      "engine_used=gemini synth=native fallback_trace=gemini:ok ignored_params=freshness,max_tokens,ui_lang,unknown:2",
+    ),
   );
-  // Cache hit with different unknown key must not leak prior or new raw key names
+  // Cache hit with different unknown key must not leak prior or new raw key names and marks cached=true
   const cachedClean = await search.execute({
     query: "answer-ignored",
     date_after: "2026-01-01",
   });
-  expect(cachedClean).toEqual({
+  expect(cachedClean).toMatchObject({
     engine_used: "gemini",
+    mode_used: "general",
     fallback_trace: [{ engine: "gemini", status: "ok" }],
-    content: "Gemini grounded summary.\n\n[engine=gemini | trace=gemini:ok]",
     citations: [{ url: sample.url, title: sample.title }],
   });
+  expect(cachedClean.content).toMatch(
+    /^Gemini grounded summary\.\n\n\[mode=general\(fallback:no_decisions_runtime\) \| engine=gemini \| synth=native \| trace=gemini:ok \| sources=1 \| took=\d+ms \| cached=true\]$/,
+  );
+});
+
+it("classifies omitted mode via Decision API using redacted query and validated filters without registering hooks or reading transcripts", async () => {
+  const getSessionMessages = vi.fn();
+  const evaluate = vi.fn(async (batch: any) => {
+    expect("recentTurns" in batch.state).toBe(false);
+    expect(batch.state).toEqual({
+      query: "TS7 isolatedDeclarations",
+      filters: { language: "en" },
+    });
+    return {
+      status: "ok",
+      result: {
+        model: "decision-mini",
+        answers: {
+          search_mode: {
+            type: "choice",
+            choice: "tech",
+            probabilities: { tech: 0.92, general: 0.08 },
+            confidence: 0.92,
+          },
+        },
+      },
+      provenance: { provider: "test", model: "decision-mini" },
+    };
+  });
+
+  const { api, hooks, search, debug } = registerProviders({
+    decisions: { evaluate },
+    getSessionMessages,
+  });
+
+  // No before_tool_call / after_tool_call hooks registered
+  expect(api.on).not.toHaveBeenCalled();
+  expect(hooks.size).toBe(0);
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (raw: string | URL) => {
+      const url = new URL(raw);
+      if (url.hostname.includes("googleapis")) {
+        return jsonResponse({
+          candidates: [
+            {
+              content: { parts: [{ text: "TS7 summary" }] },
+              groundingMetadata: {
+                groundingChunks: [
+                  { web: { title: sample.title, uri: sample.url } },
+                ],
+              },
+            },
+          ],
+        });
+      }
+      return jsonResponse({}, 429);
+    }),
+  );
+
+  const out = await search.execute({
+    query: "TS7 isolatedDeclarations",
+    language: "en",
+  });
+  expect(getSessionMessages).not.toHaveBeenCalled();
+  expect(out.mode_used).toBe("tech");
+  expect(out.mode_decision).toMatchObject({
+    mode: "tech",
+    source: "decision",
+    confidence: 0.92,
+  });
+  expect(out.ignored_params).toBeUndefined();
+  expect(debug).toHaveBeenCalledWith(
+    expect.stringContaining("mode=tech mode_source=decision"),
+  );
+});
+
+it("synthesizes non-Gemini results into kind: answer via utility model and preserves metadata + ignored notices on fallback results", async () => {
+  const complete = vi.fn(async (params: any) => {
+    expect(params.useUtilityModel).toBe(true);
+    expect(params.purpose).toBe("search-mesh.answer-synthesis");
+    return {
+      text: "Scaling laws show predictable loss curves [1].",
+      stopReason: "stop",
+    };
+  });
+  const { search } = registerProviders({ llm: { complete } });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (raw: string | URL) => {
+      const url = new URL(raw);
+      if (url.hostname === "api.firecrawl.dev") {
+        return jsonResponse({
+          success: true,
+          data: {
+            papers: [
+              {
+                primaryId: "arxiv:2601.00001",
+                title: "Scaling Paper",
+                abstract: "Loss scales as a power law.",
+                authors: ["Alice"],
+                ids: { doi: ["10.48550/arXiv.2601.00001"] },
+                createdDate: "2026-01-15",
+              },
+            ],
+          },
+        });
+      }
+      return jsonResponse({}, 429);
+    }),
+  );
+
+  const answer = await search.execute({
+    query: "scaling laws",
+    mode: "academic",
+  });
+  expect("results" in answer).toBe(false);
+  expect(answer.engine_used).toBe("firecrawl");
+  expect(answer.citations).toEqual([
+    { url: "https://arxiv.org/abs/2601.00001", title: "Scaling Paper" },
+  ]);
+  expect(answer.content).toContain(
+    "Scaling laws show predictable loss curves [1].",
+  );
+  expect(answer.content).toContain("DOI: 10.48550/arXiv.2601.00001");
+  expect(answer.content).toContain("PDF: https://arxiv.org/pdf/2601.00001");
+  expect(answer.content).toMatch(
+    /\[mode=academic\(explicit\) \| engine=firecrawl \| synth=utility \| trace=firecrawl:ok \| sources=1 \| dates=2026-01-15 \| took=\d+ms\]$/,
+  );
+
+  // Degrade to kind: results if utility model throws — academic metadata & ignored notice survive in snippet
+  complete.mockRejectedValueOnce(new Error("utility unavailable"));
+  const degraded = await search.execute({
+    query: "scaling laws 2",
+    mode: "academic",
+    ui_lang: "en",
+  });
+  expect("content" in degraded).toBe(false);
+  expect(degraded.results).toHaveLength(1);
+  expect(degraded.results[0].snippet).toContain(
+    "DOI: 10.48550/arXiv.2601.00001",
+  );
+  expect(degraded.results[0].snippet).toContain(
+    "PDF: https://arxiv.org/pdf/2601.00001",
+  );
+  expect(degraded.results[0].snippet).toContain("[ignored=ui_lang]");
+
+  // Degrade to kind: results if synthesized content exceeds MAX_ANSWER_OUTPUT_BUDGET
+  complete.mockResolvedValueOnce({
+    text: `${"x".repeat(20_100)} [1]`,
+    stopReason: "stop",
+  });
+  const overBudget = await search.execute({
+    query: "scaling laws 3",
+    mode: "academic",
+  });
+  expect("content" in overBudget).toBe(false);
+  expect(overBudget.results).toHaveLength(1);
 });
 
 it("falls back to results shape when Gemini succeeds without a summary or when citations are excluded by filters", async () => {
@@ -459,7 +664,12 @@ it("falls back to results shape when Gemini fails", async () => {
   expect(out).toMatchObject({
     engine_used: "searxng",
     ignored_params: ["country", "ui_lang"],
-    results: [sample],
+    results: [
+      {
+        ...sample,
+        snippet: `[ignored=country,ui_lang] | ${sample.snippet}`,
+      },
+    ],
   });
   expect("content" in out).toBe(false);
   expect(debug).toHaveBeenCalledWith(

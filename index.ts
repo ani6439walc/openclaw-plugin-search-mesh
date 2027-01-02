@@ -4,18 +4,33 @@ import {
 } from "openclaw/plugin-sdk/plugin-entry";
 import { markdownToText } from "openclaw/plugin-sdk/provider-web-fetch";
 import { Type } from "typebox";
+import {
+  budgetFallbackResultsForHost,
+  buildAnswerFootnote,
+  formatTrace,
+  synthesizeAnswer,
+  UTILITY_SYNTHESIS_TIMEOUT_MS,
+} from "./src/answer-synthesis.js";
 import { fetchModes, runFetch } from "./src/fetch.js";
 import {
+  resolveSearchMode,
+  type ModeDecisionTrace,
+} from "./src/mode-router.js";
+import {
   createSearch,
+  extractPublishedIsoDate,
+  extractValidatedDecisionFilters,
   freshnessOptions,
   MAX_ANSWER_OUTPUT_BUDGET,
   searchModes,
+  TOTAL_SEARCH_BUDGET_MS,
 } from "./src/search.js";
-import { settings, type Trace } from "./src/shared.js";
+import { settings, text } from "./src/shared.js";
 
 const id = "search-mesh";
+
 const searchDescription =
-  "Search the web with freshness, date-range, domain, country, and language filters across fallback backends.";
+  "Search the web with automatic mode routing, freshness, date-range, domain, country, and language filters across fallback backends.";
 const fetchDescription =
   "Extract a public web page in auto, fast, or render mode. Returns login or CAPTCHA guidance when blocked.";
 
@@ -23,10 +38,7 @@ const providerSearchParameters = Type.Object(
   {
     query: Type.String({ minLength: 1 }),
     mode: Type.Optional(
-      Type.Union(
-        searchModes.map((mode) => Type.Literal(mode)),
-        { default: "general" },
-      ),
+      Type.Union(searchModes.map((mode) => Type.Literal(mode))),
     ),
     count: Type.Optional(Type.Integer({ minimum: 1, maximum: 10, default: 5 })),
     freshness: Type.Optional(
@@ -71,8 +83,19 @@ const providerFetchParameters = Type.Object(
   { additionalProperties: false },
 );
 
-function formatTrace(trace: Trace): string {
-  return trace.map((step) => `${step.engine}:${step.status}`).join(",");
+function formatModeDebug(decision: ModeDecisionTrace): string {
+  const parts = [
+    `mode=${decision.mode}`,
+    `mode_source=${decision.source}`,
+    `mode_latency_ms=${decision.latency_ms}`,
+  ];
+  if (decision.confidence !== undefined) {
+    parts.push(`mode_confidence=${decision.confidence.toFixed(2)}`);
+  }
+  if (decision.fallback_reason) {
+    parts.push(`mode_fallback_reason=${decision.fallback_reason}`);
+  }
+  return parts.join(" ");
 }
 
 function maxSanitizedContentLength(value: string): number {
@@ -84,12 +107,19 @@ function maxSanitizedContentLength(value: string): number {
   return value.length + delimiterCount * 22;
 }
 
-function buildAnswerFootnote(trace: Trace, ignoredParams: string[]): string {
-  const parts = [`engine=gemini`, `trace=${formatTrace(trace)}`];
-  if (ignoredParams.length > 0) {
-    parts.push(`ignored=${ignoredParams.join(",")}`);
+function computeDateRange(
+  results: readonly { published_at?: string }[],
+): { min: string; max: string } | undefined {
+  let min: string | undefined;
+  let max: string | undefined;
+  for (const row of results) {
+    if (!row.published_at) continue;
+    const iso = extractPublishedIsoDate(row.published_at);
+    if (!iso) continue;
+    if (!min || iso < min) min = iso;
+    if (!max || iso > max) max = iso;
   }
-  return `[${parts.join(" | ")}]`;
+  return min && max ? { min, max } : undefined;
 }
 
 function provider(key: "geminiApiKey" | "firecrawlApiKey") {
@@ -119,37 +149,118 @@ export default definePluginEntry({
     const discovery = api.registrationMode === "discovery";
     const toolDiscovery = api.registrationMode === "tool-discovery";
     if (!full && !discovery && !toolDiscovery) return;
+
     const search = createSearch();
+
     api.registerWebSearchProvider({
       ...provider("geminiApiKey"),
       createTool: ({ config }) => ({
         description: searchDescription,
         parameters: providerSearchParameters,
         execute: async (args, context) => {
+          const startedAt = Date.now();
+          const queryText = text(args.query);
+          let modeDecision: ModeDecisionTrace | undefined;
+          let effectiveArgs = args;
+          if (queryText) {
+            const decisionBudgetMs = Math.max(
+              0,
+              TOTAL_SEARCH_BUDGET_MS - (Date.now() - startedAt),
+            );
+            modeDecision = await resolveSearchMode({
+              explicitMode: args.mode,
+              query: queryText,
+              filters: extractValidatedDecisionFilters(args),
+              decisions: api.runtime?.decisions,
+              signal: context?.signal,
+              timeoutMs: Math.min(1_800, decisionBudgetMs),
+            });
+            if (args.mode === undefined) {
+              effectiveArgs = { ...args, mode: modeDecision.mode };
+            }
+          }
+
+          const remainingBudgetMs = Math.max(
+            0,
+            TOTAL_SEARCH_BUDGET_MS - (Date.now() - startedAt),
+          );
           const output = await search(
-            args,
+            effectiveArgs,
             settings(config ?? api.config),
             context?.signal,
+            { budgetMs: remainingBudgetMs, modeDecision },
           );
-          api.logger?.debug?.(
-            `search-mesh web_search: engine_used=${output.engine_used ?? "none"} fallback_trace=${formatTrace(output.fallback_trace)} ignored_params=${output.ignored_params.length ? output.ignored_params.join(",") : "none"}`,
-          );
+
+          let synth: "native" | "utility" | undefined;
+          let answerText = "";
           if (output.engine_used === "gemini" && output.summary) {
-            const note = buildAnswerFootnote(
-              output.fallback_trace,
-              output.ignored_params,
+            synth = "native";
+            answerText = output.summary;
+          } else if (
+            output.engine_used &&
+            output.results.length > 0 &&
+            typeof api.runtime?.llm?.complete === "function"
+          ) {
+            const synthBudgetMs = Math.min(
+              UTILITY_SYNTHESIS_TIMEOUT_MS,
+              Math.max(0, TOTAL_SEARCH_BUDGET_MS - (Date.now() - startedAt)),
             );
-            const content = `${output.summary}\n\n${note}`;
+            const synthesized = await synthesizeAnswer({
+              query: queryText,
+              mode: output.mode_used,
+              results: output.results,
+              llm: api.runtime.llm,
+              signal: context?.signal,
+              timeoutMs: synthBudgetMs,
+            });
+            if (synthesized) {
+              synth = "utility";
+              answerText = synthesized;
+            }
+          }
+
+          const modeDebug = output.mode_decision
+            ? `${formatModeDebug(output.mode_decision)} `
+            : `mode=${output.mode_used} `;
+          api.logger?.debug?.(
+            `search-mesh web_search: ${modeDebug}engine_used=${output.engine_used ?? "none"} synth=${synth ?? "none"} fallback_trace=${formatTrace(output.fallback_trace)} ignored_params=${output.ignored_params.length ? output.ignored_params.join(",") : "none"}`,
+          );
+
+          if (synth && answerText && output.engine_used) {
+            const note = buildAnswerFootnote({
+              mode: output.mode_used,
+              modeDecision: output.mode_decision,
+              engine: output.engine_used,
+              synth,
+              trace: output.fallback_trace,
+              keptCount: output.results.length,
+              rawCount: output.raw_count ?? output.results.length,
+              dates: computeDateRange(output.results),
+              tookMs: Date.now() - startedAt,
+              cached: output.cached === true,
+              ignoredParams: output.ignored_params,
+            });
+            const content = `${answerText}\n\n${note}`;
             const citationUrlChars = output.results.reduce(
               (total, row) => total + row.url.length,
               0,
             );
+            const citationTitleChars = output.results.reduce(
+              (total, row) => total + maxSanitizedContentLength(row.title),
+              0,
+            );
             if (
-              citationUrlChars + maxSanitizedContentLength(content) <=
+              citationUrlChars +
+                citationTitleChars +
+                maxSanitizedContentLength(content) <=
               MAX_ANSWER_OUTPUT_BUDGET
             ) {
               return {
                 engine_used: output.engine_used,
+                mode_used: output.mode_used,
+                ...(output.mode_decision
+                  ? { mode_decision: output.mode_decision }
+                  : {}),
                 fallback_trace: output.fallback_trace,
                 ...(output.ignored_params.length
                   ? { ignored_params: output.ignored_params }
@@ -162,12 +273,17 @@ export default definePluginEntry({
               };
             }
           }
+          const ignoredNotice = output.ignored_params.length
+            ? `[ignored=${output.ignored_params.join(",")}]`
+            : undefined;
           return {
             ...output,
-            results: output.results.map((row) => ({
-              ...row,
-              published: row.published_at,
-            })),
+            results: budgetFallbackResultsForHost(
+              output.results,
+              output.mode_used,
+              ignoredNotice,
+              MAX_ANSWER_OUTPUT_BUDGET,
+            ),
           };
         },
       }),

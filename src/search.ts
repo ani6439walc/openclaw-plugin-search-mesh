@@ -1,5 +1,7 @@
 import { isBlockedHostnameOrIp } from "openclaw/plugin-sdk/ssrf-runtime";
-import { createAnySearch, openAnySearch } from "./anysearch.js";
+import { anySearchRest } from "./anysearch.js";
+import { braveSearch, toBraveCountry, toBraveLanguage } from "./brave.js";
+import type { ModeDecisionTrace } from "./mode-router.js";
 import {
   abortable,
   bearer,
@@ -13,20 +15,18 @@ import {
   reason,
   record,
   request,
+  resolveOptionalKey,
   rows,
+  searchModes,
   text,
+  type SearchEngine,
+  type SearchMode,
   type Settings,
   type Trace,
 } from "./shared.js";
 
-export const searchModes = [
-  "general",
-  "news",
-  "tech",
-  "academic",
-  "social",
-  "images",
-] as const;
+export { searchModes, type SearchEngine, type SearchMode };
+
 export const freshnessOptions = [
   "day",
   "week",
@@ -34,12 +34,31 @@ export const freshnessOptions = [
   "year",
   "any",
 ] as const;
-type Mode = (typeof searchModes)[number];
 type Freshness = (typeof freshnessOptions)[number];
+
+export const MODE_CHAINS: Record<SearchMode, readonly SearchEngine[]> = {
+  general: ["gemini", "brave", "anysearch", "firecrawl", "searxng"],
+  news: ["gemini", "firecrawl", "brave", "searxng"],
+  tech: ["gemini", "anysearch", "brave", "firecrawl", "searxng"],
+  academic: ["firecrawl", "anysearch", "gemini", "searxng"],
+  social: ["gemini", "brave", "anysearch", "firecrawl", "searxng"],
+  images: ["anysearch", "searxng", "firecrawl"],
+};
+
+export const ENGINE_TIMEOUT_MS: Record<SearchEngine, number> = {
+  gemini: 6_000,
+  brave: 4_000,
+  anysearch: 6_000,
+  firecrawl: 5_000,
+  searxng: 10_000,
+};
+
+export const TOTAL_SEARCH_BUDGET_MS = 30_000;
+
 type Search = {
   query: string;
   count: number;
-  mode: Mode;
+  mode: SearchMode;
   freshness: Freshness;
   domainFilter?: string[];
   dateAfter?: string;
@@ -47,17 +66,29 @@ type Search = {
   country?: string;
   language?: string;
 };
+
 type Result = {
   title: string;
   url: string;
   snippet: string;
   published_at?: string;
+  authors?: string[];
+  doi?: string;
+  pdf_url?: string;
+  venue?: string;
+  img_src?: string;
+  resolution?: string;
 };
+
 export type SearchOutput = {
   engine_used: string | null;
+  mode_used: SearchMode;
+  mode_decision?: ModeDecisionTrace;
   fallback_trace: Trace;
   ignored_params: string[];
   results: Result[];
+  raw_count?: number;
+  cached?: boolean;
   summary?: string;
 };
 
@@ -90,6 +121,20 @@ const KNOWN_IGNORED_SEARCH_ARGS = new Set([
   "max_tokens_per_page",
 ]);
 
+const FIRECRAWL_PAPER_URLS: Record<string, string> = {
+  arxiv: "https://arxiv.org/abs/",
+  doi: "https://doi.org/",
+  pmcid: "https://pmc.ncbi.nlm.nih.gov/articles/",
+  pmid: "https://pubmed.ncbi.nlm.nih.gov/",
+};
+
+const FRESHNESS_DAYS: Record<Exclude<Freshness, "any">, number> = {
+  day: 1,
+  week: 7,
+  month: 30,
+  year: 365,
+};
+
 function normalizeCountry(value: unknown): string | undefined {
   const raw = text(value);
   if (!raw || !COUNTRY_PATTERN.test(raw)) return undefined;
@@ -109,18 +154,55 @@ function normalizeLanguage(value: unknown): string | undefined {
   return [lang, script, region].filter(Boolean).join("-");
 }
 
-function toSearxngLanguage(language: string): string {
+function toLocaleTag(language?: string, country?: string): string | undefined {
+  if (!language) return undefined;
   const parts = language.split("-");
   const primary = parts[0].toLowerCase();
   const region = parts.find(
     (part, index) => index > 0 && /^[A-Z]{2}$/.test(part),
   );
-  return region ? `${primary}-${region}` : primary;
+  if (region) return `${primary}-${region}`;
+  if (country) return `${primary}-${country}`;
+  return primary;
+}
+
+function languageHasRegion(language?: string): boolean {
+  if (!language) return false;
+  return language
+    .split("-")
+    .some((part, index) => index > 0 && /^[A-Z]{2}$/.test(part));
 }
 
 function toFirecrawlLanguage(language: string): string | undefined {
   const primary = language.split("-")[0]?.toLowerCase() ?? "";
   return /^[a-z]{2}$/.test(primary) ? primary : undefined;
+}
+
+function dateAfterToTimeRange(
+  dateAfter?: string,
+): Exclude<Freshness, "any"> | undefined {
+  if (!dateAfter) return undefined;
+  const [year, month, day] = dateAfter.split("-").map(Number);
+  const targetMs = Date.UTC(year, month - 1, day);
+  const nowMs = Date.now();
+  const diffDays = Math.max(0, (nowMs - targetMs) / 86_400_000);
+  if (diffDays <= 1.5) return "day";
+  if (diffDays <= 7.5) return "week";
+  if (diffDays <= 31.5) return "month";
+  if (diffDays <= 366.5) return "year";
+  return undefined;
+}
+
+function freshnessToFromIsoDate(freshness: Exclude<Freshness, "any">): string {
+  const now = new Date();
+  const from = new Date(
+    Date.UTC(
+      now.getUTCFullYear(),
+      now.getUTCMonth(),
+      now.getUTCDate() - FRESHNESS_DAYS[freshness],
+    ),
+  );
+  return from.toISOString().slice(0, 10);
 }
 
 const ORIGIN_PATTERN = /^https?:\/\/([^/?#:@]+)\/*$/i;
@@ -233,18 +315,9 @@ function buildSiteClause(domains?: string[]): string {
   return `(${domains.map((d) => `site:${d}`).join(" OR ")})`;
 }
 
-function buildOperatorQuery(
-  query: string,
-  domains?: string[],
-  dateAfter?: string,
-  dateBefore?: string,
-): string {
-  const parts = [query];
+function withSiteClause(query: string, domains?: string[]): string {
   const site = buildSiteClause(domains);
-  if (site) parts.push(site);
-  if (dateAfter) parts.push(`after:${dateAfter}`);
-  if (dateBefore) parts.push(`before:${dateBefore}`);
-  return parts.join(" ");
+  return site ? `${query} ${site}` : query;
 }
 
 function hostMatchesDomainFilter(hostname: string, domains: string[]): boolean {
@@ -254,7 +327,7 @@ function hostMatchesDomainFilter(hostname: string, domains: string[]): boolean {
   );
 }
 
-function extractPublishedIsoDate(published: string): string | undefined {
+export function extractPublishedIsoDate(published: string): string | undefined {
   const trimmed = published.trim();
   if (!trimmed) return undefined;
   const isoPrefix = /^(\d{4}-\d{2}-\d{2})(?:$|[T\s])/.exec(trimmed);
@@ -266,7 +339,7 @@ function extractPublishedIsoDate(published: string): string | undefined {
   return new Date(timestamp).toISOString().slice(0, 10);
 }
 
-const guidance: Record<Exclude<Mode, "images">, string> = {
+const guidance: Record<Exclude<SearchMode, "images">, string> = {
   general: "Prioritize credible sources relevant to the query.",
   news: "Prioritize the latest news reporting and include publication dates.",
   tech: "Prioritize official documentation, GitHub repositories, issues and releases, RFCs, and Stack Overflow.",
@@ -275,8 +348,12 @@ const guidance: Record<Exclude<Mode, "images">, string> = {
     "Prioritize authentic discussions from Reddit, Hacker News, and relevant forums.",
 };
 
-async function gemini(settings: Settings, search: Search, signal: AbortSignal) {
-  const key = await settings.key("geminiApiKey");
+async function gemini(
+  key: string,
+  settings: Settings,
+  search: Search,
+  signal: AbortSignal,
+) {
   signal.throwIfAborted();
   const {
     query,
@@ -308,7 +385,8 @@ async function gemini(settings: Settings, search: Search, signal: AbortSignal) {
   const languageHint = language
     ? ` Prefer sources and answer in language ${language}.`
     : "";
-  const prompt = `Use Google Search to answer with a concise grounded summary and up to ${count} sources. ${guidance[mode as keyof typeof guidance]} ${time}${domainHint}${countryHint}${languageHint}\nSearch query: ${query}`;
+  const modeGuidance = mode === "images" ? guidance.general : guidance[mode];
+  const prompt = `Use Google Search to answer with a concise grounded summary and up to ${count} sources. ${modeGuidance} ${time}${domainHint}${countryHint}${languageHint}\nSearch query: ${query}`;
   const googleSearchTool: Record<string, unknown> = {};
   if (dateAfter || dateBefore) {
     const startTime = dateAfter
@@ -361,12 +439,59 @@ async function gemini(settings: Settings, search: Search, signal: AbortSignal) {
   return { results, summary };
 }
 
-async function firecrawl(
-  settings: Settings,
-  search: Search,
-  signal: AbortSignal,
-) {
-  const key = await settings.key("firecrawlApiKey");
+function parseFirecrawlPaper(raw: unknown) {
+  const row = record(raw);
+  const primaryId = text(row.primaryId);
+  const colonIdx = primaryId.indexOf(":");
+  if (colonIdx === -1) return undefined;
+  const namespace = primaryId.slice(0, colonIdx);
+  const paperId = primaryId.slice(colonIdx + 1).trim();
+  const baseUrl = FIRECRAWL_PAPER_URLS[namespace];
+  if (!baseUrl || !paperId) return undefined;
+
+  const ids = record(row.ids);
+  const doi =
+    text(rows(ids.doi)[0]) || (namespace === "doi" ? paperId : undefined);
+  const authors = rows(row.authors).map(text).filter(Boolean);
+  const pdfUrl =
+    namespace === "arxiv" ? `https://arxiv.org/pdf/${paperId}` : undefined;
+  const publishedAt = text(row.createdDate) || undefined;
+
+  return {
+    url: `${baseUrl}${paperId}`,
+    title: text(row.title) || primaryId,
+    snippet: text(row.abstract),
+    ...(publishedAt ? { published_at: publishedAt } : {}),
+    ...(authors.length ? { authors } : {}),
+    ...(doi ? { doi } : {}),
+    ...(pdfUrl ? { pdf_url: pdfUrl } : {}),
+  };
+}
+
+function parseFirecrawlImage(raw: unknown) {
+  const row = record(raw);
+  const url = text(row.url);
+  if (!url) return undefined;
+  const imgSrc = text(row.imageUrl);
+  const width = row.imageWidth;
+  const height = row.imageHeight;
+  const resolution =
+    typeof width === "number" &&
+    typeof height === "number" &&
+    width > 0 &&
+    height > 0
+      ? `${width} x ${height}`
+      : undefined;
+  return {
+    url,
+    title: text(row.title) || "",
+    snippet: resolution ? `Dimensions: ${resolution}` : "",
+    ...(imgSrc ? { img_src: imgSrc } : {}),
+    ...(resolution ? { resolution } : {}),
+  };
+}
+
+async function firecrawl(key: string, search: Search, signal: AbortSignal) {
   signal.throwIfAborted();
   const {
     query,
@@ -379,53 +504,83 @@ async function firecrawl(
     country,
     language,
   } = search;
-  const categories =
-    mode === "tech"
-      ? ["developer"]
-      : mode === "academic"
-        ? ["research"]
-        : undefined;
-  let tbs: string | undefined;
-  if (dateAfter || dateBefore) {
-    const parts = ["cdr:1"];
-    if (dateAfter) parts.push(`cd_min:${toFirecrawlDate(dateAfter)}`);
-    if (dateBefore) parts.push(`cd_max:${toFirecrawlDate(dateBefore)}`);
-    tbs = parts.join(",");
-  } else {
-    tbs = {
-      day: "qdr:d",
-      week: "qdr:w",
-      month: "qdr:m",
-      year: "qdr:y",
-      any: undefined,
-    }[freshness];
+
+  const source =
+    mode === "news"
+      ? "news"
+      : mode === "images"
+        ? "images"
+        : mode === "academic"
+          ? "papers"
+          : "web";
+
+  const body: Record<string, unknown> = {
+    query: withSiteClause(query, domainFilter),
+    limit: count,
+    sources: [source],
+  };
+
+  if (source === "papers") {
+    const fromDate =
+      dateAfter ??
+      (freshness !== "any" ? freshnessToFromIsoDate(freshness) : undefined);
+    const toDate = dateBefore;
+    if (fromDate || toDate) {
+      body.date = {
+        ...(fromDate ? { from: fromDate } : {}),
+        ...(toDate ? { to: toDate } : {}),
+      };
+    }
+  } else if (source === "web" || source === "news") {
+    let tbs: string | undefined;
+    if (dateAfter || dateBefore) {
+      const parts = ["cdr:1"];
+      if (dateAfter) parts.push(`cd_min:${toFirecrawlDate(dateAfter)}`);
+      if (dateBefore) parts.push(`cd_max:${toFirecrawlDate(dateBefore)}`);
+      tbs = parts.join(",");
+    } else {
+      tbs = {
+        day: "qdr:d",
+        week: "qdr:w",
+        month: "qdr:m",
+        year: "qdr:y",
+        any: undefined,
+      }[freshness];
+    }
+    if (tbs) body.tbs = tbs;
   }
-  const site = buildSiteClause(domainFilter);
-  const searchQuery = site ? `${query} ${site}` : query;
-  const source = mode === "news" || mode === "images" ? mode : "web";
+  // Never send scrapeOptions or tbs on images.
+  if (country) body.country = country;
   const lang = language ? toFirecrawlLanguage(language) : undefined;
+  if (lang) body.lang = lang;
+
   const response = await json(
     await post(
       "https://api.firecrawl.dev/v2/search",
-      {
-        query: searchQuery,
-        limit: count,
-        sources: [source],
-        categories,
-        tbs,
-        ...(country ? { country } : {}),
-        ...(lang ? { lang } : {}),
-      },
+      body,
       signal,
       bearer(key),
     ),
     key,
   );
   if (response.success === false) throw new Failure("backend_error");
-  const results = Array.isArray(response.data)
+  const rawItems = Array.isArray(response.data)
     ? response.data
     : rows(record(response.data)[source]);
-  return { results };
+
+  if (source === "papers") {
+    const results = rawItems
+      .map(parseFirecrawlPaper)
+      .filter((item): item is NonNullable<typeof item> => item !== undefined);
+    return { results };
+  }
+  if (source === "images") {
+    const results = rawItems
+      .map(parseFirecrawlImage)
+      .filter((item): item is NonNullable<typeof item> => item !== undefined);
+    return { results };
+  }
+  return { results: rawItems };
 }
 
 async function searxng(
@@ -435,7 +590,7 @@ async function searxng(
 ) {
   const url = httpUrl(settings.searxngUrl);
   if (!url) throw new Failure("invalid_endpoint");
-  const categories = {
+  const categories: Record<SearchMode, string> = {
     general: "general",
     news: "news",
     tech: "it",
@@ -444,21 +599,22 @@ async function searxng(
     social: "general",
   };
   url.searchParams.set("format", "json");
-  url.searchParams.set(
-    "q",
-    buildOperatorQuery(
-      search.query,
-      search.domainFilter,
-      search.dateAfter,
-      search.dateBefore,
-    ),
-  );
+  // Never inject after:/before: operators into SearXNG q; post-filter enforces exact date bounds.
+  url.searchParams.set("q", withSiteClause(search.query, search.domainFilter));
   url.searchParams.set("categories", categories[search.mode]);
-  if (search.freshness !== "any")
-    url.searchParams.set("time_range", search.freshness);
+
+  const timeRange =
+    search.dateAfter || search.dateBefore
+      ? dateAfterToTimeRange(search.dateAfter)
+      : search.freshness !== "any"
+        ? search.freshness
+        : undefined;
+  if (timeRange) url.searchParams.set("time_range", timeRange);
   else url.searchParams.delete("time_range");
-  if (search.language)
-    url.searchParams.set("language", toSearxngLanguage(search.language));
+
+  const locale = toLocaleTag(search.language, search.country);
+  if (locale) url.searchParams.set("language", locale);
+
   const response = await json(await request(url, { signal }));
   return { results: rows(response.results) };
 }
@@ -524,6 +680,14 @@ function normalize(
       0,
       1_200,
     );
+    const authors = Array.isArray(row.authors)
+      ? row.authors.map(text).filter(Boolean)
+      : [];
+    const doi = text(row.doi);
+    const pdfUrl = text(row.pdf_url);
+    const venue = text(row.venue);
+    const imgSrc = text(row.img_src ?? row.imageUrl ?? row.image_url);
+    const resolution = text(row.resolution);
     result.push({
       title,
       url: url.href,
@@ -531,6 +695,12 @@ function normalize(
       ...(published && published.length <= 64
         ? { published_at: published }
         : {}),
+      ...(authors.length ? { authors } : {}),
+      ...(doi ? { doi } : {}),
+      ...(pdfUrl ? { pdf_url: pdfUrl } : {}),
+      ...(venue ? { venue } : {}),
+      ...(mode === "images" && imgSrc ? { img_src: imgSrc } : {}),
+      ...(mode === "images" && resolution ? { resolution } : {}),
     });
   }
   return { results: result, droppedAny };
@@ -543,35 +713,95 @@ function engineIgnoredParams(
 ): string[] {
   const ignored: string[] = [];
   if (engine === "anysearch") {
-    if (search.country) ignored.push("country");
-    if (search.language) ignored.push(languageSourceKey);
+    if (
+      search.country &&
+      (!search.language || languageHasRegion(search.language))
+    ) {
+      ignored.push("country");
+    }
+    // AnySearch REST has no native time-range / freshness parameter.
+    if (search.freshness !== "any") ignored.push("freshness");
+    if (search.dateAfter) ignored.push("date_after");
+    if (search.dateBefore) ignored.push("date_before");
   } else if (engine === "searxng") {
-    if (search.country) ignored.push("country");
+    if (
+      search.country &&
+      (!search.language || languageHasRegion(search.language))
+    ) {
+      ignored.push("country");
+    }
   } else if (engine === "firecrawl") {
     if (search.language && !toFirecrawlLanguage(search.language)) {
+      ignored.push(languageSourceKey);
+    }
+    if (search.mode === "images") {
+      if (search.freshness !== "any") ignored.push("freshness");
+      if (search.dateAfter) ignored.push("date_after");
+      if (search.dateBefore) ignored.push("date_before");
+    }
+  } else if (engine === "brave") {
+    if (search.country && !toBraveCountry(search.country)) {
+      ignored.push("country");
+    }
+    if (search.language && !toBraveLanguage(search.language)) {
       ignored.push(languageSourceKey);
     }
   }
   return ignored;
 }
 
+export function extractValidatedDecisionFilters(
+  args: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const filters: Record<string, unknown> = {};
+  if (
+    typeof args.freshness === "string" &&
+    (freshnessOptions as readonly string[]).includes(args.freshness) &&
+    args.freshness !== "any"
+  ) {
+    filters.freshness = args.freshness;
+  }
+  if (typeof args.date_after === "string") {
+    const valid = parseCalendarIsoDate(args.date_after.trim());
+    if (valid && Number(valid.slice(0, 4)) >= 1970) filters.date_after = valid;
+  }
+  if (typeof args.date_before === "string") {
+    const valid = parseCalendarIsoDate(args.date_before.trim());
+    if (valid && Number(valid.slice(0, 4)) >= 1970) filters.date_before = valid;
+  }
+  const country = normalizeCountry(args.country);
+  if (country) filters.country = country;
+  const language =
+    normalizeLanguage(args.language) ?? normalizeLanguage(args.search_lang);
+  if (language) filters.language = language;
+  if (Array.isArray(args.domain_filter) && args.domain_filter.length > 0) {
+    try {
+      const domains = parseDomainFilter(args.domain_filter);
+      if (domains?.length) filters.domain_filter = domains.slice(0, 5);
+    } catch {
+      // Omit invalid domains from classifier state; full validation runs in search().
+    }
+  }
+  return Object.keys(filters).length > 0 ? filters : undefined;
+}
+
 function mergeIgnored(base: string[], extra: string[]): string[] {
   return Array.from(new Set([...base, ...extra])).sort();
 }
 
+export type SearchRunOptions = {
+  budgetMs?: number;
+  modeDecision?: ModeDecisionTrace;
+};
+
 export function createSearch() {
-  const anySearch = createAnySearch();
   const cache = new Map<string, { until: number; output: SearchOutput }>();
-  const limits = {
-    gemini: 6_000,
-    anysearch: 7_000,
-    firecrawl: 5_000,
-    searxng: 12_000,
-  };
+
   return async (
     args: Record<string, unknown>,
     settings: Settings,
     parent?: AbortSignal,
+    options?: SearchRunOptions,
   ): Promise<SearchOutput> => {
     parent?.throwIfAborted();
     const query = text(args.query);
@@ -653,50 +883,97 @@ export function createSearch() {
       ...(country ? { country } : {}),
       ...(language ? { language } : {}),
     };
-    const key = JSON.stringify(search);
-    const cached = cache.get(key);
-    cache.delete(key);
+    const cacheKey = JSON.stringify(search);
+    const cached = cache.get(cacheKey);
+    cache.delete(cacheKey);
     if (cached && cached.until > Date.now()) {
-      cache.set(key, cached);
+      cache.set(cacheKey, cached);
       const cloned = structuredClone(cached.output);
       cloned.ignored_params = mergeIgnored(
         baseIgnored,
         engineIgnoredParams(cloned.engine_used, search, languageSourceKey),
       );
+      cloned.cached = true;
+      if (options?.modeDecision) {
+        cloned.mode_decision = options.modeDecision;
+      }
       return cloned;
     }
 
-    const chain = deadline(30_000, parent);
-    const engines = {
-      gemini: (signal: AbortSignal) => gemini(settings, search, signal),
-      firecrawl: (signal: AbortSignal) => firecrawl(settings, search, signal),
-      searxng: (signal: AbortSignal) => searxng(settings, search, signal),
-      anysearch: async (signal: AbortSignal) => {
-        const secret = await settings.key("anySearchApiKey");
-        const call = await openAnySearch(secret, signal);
-        const baseQuery = buildOperatorQuery(
-          query,
-          domainFilter,
-          dateAfter,
-          dateBefore,
-        );
-        const searchQuery =
-          freshness === "any"
-            ? baseQuery
-            : `${baseQuery} (published in the past ${freshness})`;
-        return { results: await anySearch(call, searchQuery, mode, count) };
-      },
-    };
-    const order =
-      mode === "images"
-        ? (["firecrawl", "anysearch", "searxng"] as const)
-        : (["gemini", "anysearch", "firecrawl", "searxng"] as const);
+    const totalBudgetMs = Math.max(
+      0,
+      Math.min(
+        TOTAL_SEARCH_BUDGET_MS,
+        options?.budgetMs ?? TOTAL_SEARCH_BUDGET_MS,
+      ),
+    );
+    const deadlineAt = Date.now() + totalBudgetMs;
+    const chain = deadline(Math.max(1, totalBudgetMs), parent);
+
+    const order = settings.chains?.[mode]?.length
+      ? settings.chains[mode]!
+      : MODE_CHAINS[mode];
+
     const fallback_trace: Trace = [];
     for (const engine of order) {
-      if (chain.aborted) break;
-      const signal = deadline(limits[engine], chain);
+      parent?.throwIfAborted();
+      const remainingMs = deadlineAt - Date.now();
+      if (remainingMs <= 0 || chain.aborted) break;
+      const engineTimeout = Math.min(ENGINE_TIMEOUT_MS[engine], remainingMs);
+      const signal = deadline(engineTimeout, chain);
+
       try {
-        const payload = await abortable(signal, () => engines[engine](signal));
+        const payload = await abortable(signal, async () => {
+          if (engine === "gemini") {
+            const apiKey = await resolveOptionalKey(settings, "geminiApiKey");
+            if (!apiKey) throw new Failure("skipped:no_key");
+            return gemini(apiKey, settings, search, signal);
+          }
+          if (engine === "brave") {
+            const apiKey = await resolveOptionalKey(settings, "braveApiKey");
+            if (!apiKey) throw new Failure("skipped:no_key");
+            return braveSearch(
+              {
+                query: withSiteClause(query, domainFilter),
+                count,
+                freshness,
+                dateAfter,
+                dateBefore,
+                country,
+                language,
+                apiKey,
+              },
+              signal,
+            );
+          }
+          if (engine === "anysearch") {
+            const apiKey = await resolveOptionalKey(
+              settings,
+              "anySearchApiKey",
+            );
+            const results = await anySearchRest(
+              {
+                query: withSiteClause(query, domainFilter),
+                mode,
+                count,
+                language: toLocaleTag(language, country),
+                apiKey,
+              },
+              signal,
+            );
+            return { results };
+          }
+          if (engine === "firecrawl") {
+            const apiKey = await resolveOptionalKey(
+              settings,
+              "firecrawlApiKey",
+            );
+            if (!apiKey) throw new Failure("skipped:no_key");
+            return firecrawl(apiKey, search, signal);
+          }
+          return searxng(settings, search, signal);
+        });
+
         const { results, droppedAny } = normalize(payload.results, search);
         if (!results.length) throw new Failure("empty_results");
         fallback_trace.push({ engine, status: "ok" });
@@ -716,14 +993,24 @@ export function createSearch() {
         );
         const output: SearchOutput = {
           engine_used: engine,
+          mode_used: mode,
+          ...(options?.modeDecision
+            ? { mode_decision: options.modeDecision }
+            : {}),
           fallback_trace,
           ignored_params,
           results,
+          raw_count: payload.results.length,
+          cached: false,
           ...(summary ? { summary } : {}),
         };
-        cache.set(key, {
+        cache.set(cacheKey, {
           until: Date.now() + 900_000,
-          output: structuredClone({ ...output, ignored_params: [] }),
+          output: structuredClone({
+            ...output,
+            ignored_params: [],
+            mode_decision: undefined,
+          }),
         });
         if (cache.size > 256) cache.delete(cache.keys().next().value!);
         return output;
@@ -734,6 +1021,8 @@ export function createSearch() {
     }
     return {
       engine_used: null,
+      mode_used: mode,
+      ...(options?.modeDecision ? { mode_decision: options.modeDecision } : {}),
       fallback_trace,
       ignored_params: mergeIgnored(baseIgnored, []),
       results: [],
