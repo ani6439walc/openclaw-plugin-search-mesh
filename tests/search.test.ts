@@ -344,10 +344,16 @@ describe("search routing", () => {
     );
 
     const out = await createSearch()(
-      { query: "sunset", mode: "images", freshness: "week" },
+      {
+        query: "sunset",
+        mode: "images",
+        date_after: "2026-01-01",
+        date_before: "2026-12-31",
+      },
       config,
     );
     expect(out.engine_used).toBe("firecrawl");
+    expect(out.ignored_params).toEqual(["date_after", "date_before"]);
     expect(firecrawlBody?.sources).toEqual(["images"]);
     expect(firecrawlBody?.tbs).toBeUndefined();
     expect(firecrawlBody?.scrapeOptions).toBeUndefined();

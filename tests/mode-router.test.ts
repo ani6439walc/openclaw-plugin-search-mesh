@@ -3,6 +3,7 @@ import type { DecisionRuntimeV1 } from "openclaw/plugin-sdk/decisions";
 import {
   createContextBridge,
   extractRecentTurns,
+  fingerprintSearchArgs,
   resolveSearchMode,
 } from "../src/mode-router.js";
 
@@ -88,7 +89,16 @@ describe("extractRecentTurns", () => {
         sessionKey: "s1",
         agentId: "main",
         recentTurns: extractRecentTurns([
-          { role: "user", content: '{"password": "mysecretpassword"}' },
+          {
+            role: "user",
+            content:
+              '{"password": "mysecretpassword", "client_secret": "oauth_cs_999999", "clientSecret": "camel_cs_888888"}',
+          },
+          {
+            role: "assistant",
+            content:
+              "JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature12345678",
+          },
         ]),
         createdAt: Date.now(),
         startedAt: Date.now(),
@@ -100,16 +110,41 @@ describe("extractRecentTurns", () => {
     expect(serialized).not.toContain("secretpass");
     expect(serialized).not.toContain("tok_1234567890");
     expect(serialized).not.toContain("mysecretpassword");
+    expect(serialized).not.toContain("oauth_cs_999999");
+    expect(serialized).not.toContain("camel_cs_888888");
+    expect(serialized).not.toContain("signature12345678");
     expect(seenState).toMatchObject({
       query: "debug https://[redacted]@api.example.com with [redacted]",
       filters: { language: "en" },
-      recentTurns: [{ role: "user", text: '{"password": "[redacted]"}' }],
+      recentTurns: [
+        {
+          role: "user",
+          text: '{"password": "[redacted]", "client_secret": "[redacted]", "clientSecret": "[redacted]"}',
+        },
+        { role: "assistant", text: "JWT [redacted]" },
+      ],
+    });
+  });
+
+  it("skips Decision API without extending budget when remaining timeoutMs < 100ms", async () => {
+    const evaluate = vi.fn();
+    const res = await resolveSearchMode({
+      explicitMode: undefined,
+      query: "fast",
+      timeoutMs: 40,
+      decisions: { evaluate },
+    });
+    expect(evaluate).not.toHaveBeenCalled();
+    expect(res).toMatchObject({
+      mode: "general",
+      source: "fallback",
+      fallback_reason: "budget_exhausted",
     });
   });
 });
 
 describe("createContextBridge", () => {
-  it("stores, consumes once, removes, sweeps expired entries, and caps size", () => {
+  it("enqueues by fingerprint, dequeues FIFO once, cancels by toolCallId, sweeps TTL, and caps size", () => {
     let clock = 1_000;
     const bridge = createContextBridge({
       maxEntries: 2,
@@ -117,32 +152,39 @@ describe("createContextBridge", () => {
       now: () => clock,
     });
 
-    const t1 = bridge.put({
-      sessionKey: "s1",
-      agentId: "main",
-      recentTurns: [{ role: "user", text: "hi" }],
-    });
-    expect(t1).toMatch(/^[a-f0-9]{32}$/);
+    const fp1 = fingerprintSearchArgs({ query: "hello" });
+    bridge.enqueue(
+      fp1,
+      {
+        sessionKey: "s1",
+        agentId: "main",
+        recentTurns: [{ role: "user", text: "hi" }],
+      },
+      "call-1",
+    );
     expect(bridge.size()).toBe(1);
 
-    // Consume deletes immediately
-    const consumed = bridge.consume(t1);
+    // Dequeue removes immediately
+    const consumed = bridge.dequeue(fp1);
     expect(consumed?.sessionKey).toBe("s1");
-    expect(bridge.consume(t1)).toBeUndefined();
+    expect(bridge.dequeue(fp1)).toBeUndefined();
     expect(bridge.size()).toBe(0);
 
-    // Max size eviction
-    const a = bridge.put({ recentTurns: [] });
-    const b = bridge.put({ recentTurns: [] });
-    const c = bridge.put({ recentTurns: [] });
+    // Max size eviction & cancel by toolCallId
+    const fpA = fingerprintSearchArgs({ query: "a" });
+    const fpB = fingerprintSearchArgs({ query: "b" });
+    const fpC = fingerprintSearchArgs({ query: "c" });
+    bridge.enqueue(fpA, { recentTurns: [] }, "call-a");
+    bridge.enqueue(fpB, { recentTurns: [] }, "call-b");
+    bridge.enqueue(fpC, { recentTurns: [] }, "call-c");
     expect(bridge.size()).toBe(2);
-    expect(bridge.consume(a)).toBeUndefined();
-    expect(bridge.remove(b)).toBe(true);
+    expect(bridge.dequeue(fpA)).toBeUndefined();
+    expect(bridge.cancel("call-b")).toBe(true);
     expect(bridge.size()).toBe(1);
 
     // TTL expiration
     clock += 6_000;
-    expect(bridge.consume(c)).toBeUndefined();
+    expect(bridge.dequeue(fpC)).toBeUndefined();
     expect(bridge.size()).toBe(0);
   });
 });

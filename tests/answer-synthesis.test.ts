@@ -86,7 +86,7 @@ describe("synthesizeAnswer", () => {
       expect(params.messages[0].content).toContain(
         "https://arxiv.org/pdf/2601.00001",
       );
-      return { text: "Grounded synthesis [1]." };
+      return { text: "Grounded synthesis [1].", stopReason: "stop" };
     });
 
     const academic = await synthesizeAnswer({
@@ -106,7 +106,9 @@ describe("synthesizeAnswer", () => {
       ],
       llm: { complete: complete as any },
     });
-    expect(academic).toBe("Grounded synthesis [1].");
+    expect(academic).toContain("Grounded synthesis [1].");
+    expect(academic).toContain("DOI: 10.1234/test");
+    expect(academic).toContain("PDF: https://arxiv.org/pdf/2601.00001");
 
     const imageComplete = vi.fn(async (params: any) => {
       expect(params.systemPrompt).toContain("img_src");
@@ -115,7 +117,8 @@ describe("synthesizeAnswer", () => {
       );
       expect(params.messages[0].content).toContain("1920 x 1080");
       return {
-        text: "Found sunset image [1]: https://cdn.example.com/pic.jpg (1920 x 1080).",
+        text: "Found sunset image [1].",
+        stopReason: "end_turn",
       };
     });
     const imageOut = await synthesizeAnswer({
@@ -132,7 +135,53 @@ describe("synthesizeAnswer", () => {
       ],
       llm: { complete: imageComplete as any },
     });
-    expect(imageOut).toContain("https://cdn.example.com/pic.jpg");
+    expect(imageOut).toContain("Found sunset image [1].");
+    expect(imageOut).toContain("Image: https://cdn.example.com/pic.jpg");
+    expect(imageOut).toContain("Resolution: 1920 x 1080");
+  });
+
+  it("rejects truncated stopReason (length), uncited drafts, and out-of-range citations", async () => {
+    expect(
+      await synthesizeAnswer({
+        query: "q",
+        mode: "general",
+        results: [{ title: "T", url: "https://example.com", snippet: "S" }],
+        llm: {
+          complete: vi.fn(async () => ({
+            text: "Truncated answer [1]...",
+            stopReason: "length",
+          })) as any,
+        },
+      }),
+    ).toBeUndefined();
+
+    expect(
+      await synthesizeAnswer({
+        query: "q",
+        mode: "general",
+        results: [{ title: "T", url: "https://example.com", snippet: "S" }],
+        llm: {
+          complete: vi.fn(async () => ({
+            text: "Answer without any citation markers.",
+            stopReason: "stop",
+          })) as any,
+        },
+      }),
+    ).toBeUndefined();
+
+    expect(
+      await synthesizeAnswer({
+        query: "q",
+        mode: "general",
+        results: [{ title: "T", url: "https://example.com", snippet: "S" }],
+        llm: {
+          complete: vi.fn(async () => ({
+            text: "Out of range citation [2].",
+            stopReason: "stop",
+          })) as any,
+        },
+      }),
+    ).toBeUndefined();
   });
 
   it("degrades safely to undefined on error, empty output, stopReason error, or timeout", async () => {

@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import type {
   DecisionBatch,
   DecisionRuntimeV1,
@@ -36,27 +36,35 @@ export type ModeDecisionTrace = {
 };
 
 export const DEFAULT_DECISION_TIMEOUT_MS = 1_800;
+export const MIN_DECISION_TIMEOUT_MS = 100;
 export const HISTORY_READ_TIMEOUT_MS = 500;
 export const MODE_CONFIDENCE_THRESHOLD = 0.55;
 const MAX_TURNS = 5;
 const MAX_TURN_CHARS = 300;
 const MAX_QUERY_CHARS = 500;
 const MAX_BRIDGE_ENTRIES = 256;
-const BRIDGE_TTL_MS = 60_000;
+const BRIDGE_TTL_MS = 15_000;
 const QUESTION_KEY = "search_mode";
 
-const SENSITIVE_PATTERNS: readonly RegExp[] = [
-  // Authorization headers / scheme tokens
-  /\b(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{6,}\b/gi,
-  // URL-embedded credentials (https://user:pass@host)
-  /(https?:\/\/)([^/\s:@]+:[^/\s@]+)@/gi,
-  // Well-known vendor key prefixes
-  /\b(?:sk|pk|fc|ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|AIza|BSA|AKIA)[A-Za-z0-9_-]{10,}\b/g,
-  // JSON-quoted credential fields ("api_key": "...", "token": "...", "password": "...", etc.)
-  /("(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret(?:[_-]?key)?|password|passwd|token|authorization|x-subscription-token|x-goog-api-key)"\s*:\s*")([^"\r\n]{4,})(")/gi,
-  // Single-quoted or unquoted key=value / key: value credential fields
-  /\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret(?:[_-]?key)?|password|passwd|token|authorization|x-subscription-token|x-goog-api-key)\s*[:=]\s*)(?:'[^'\r\n]{4,}'|"[^"\r\n]{4,}"|[^\s"',;}{]{6,})/gi,
-];
+const CREDENTIAL_FIELD_NAMES =
+  "(?:client[_-]?secret|clientSecret|private[_-]?key|privateKey|api[_-]?key|apiKey|access[_-]?token|accessToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|auth[_-]?token|authToken|secret[_-]?key|secretKey|secret|password|passwd|token|authorization|cookie|set-cookie|x-api-key|x-subscription-token|x-goog-api-key|x-auth-token)";
+
+const PEM_BLOCK_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi;
+const AUTH_SCHEME_RE = /\b(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{6,}\b/gi;
+const URL_CREDS_RE = /(https?:\/\/)([^/\s:@]+:[^/\s@]+)@/gi;
+const JWT_RE =
+  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+const VENDOR_KEY_RE =
+  /\b(?:sk|pk|fc|ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|AIza|BSA|AKIA)[A-Za-z0-9_-]{10,}\b/g;
+const JSON_QUOTED_CRED_RE = new RegExp(
+  `("${CREDENTIAL_FIELD_NAMES}"\\s*:\\s*")([^"\\r\\n]{2,})(")`,
+  "gi",
+);
+const KV_CRED_RE = new RegExp(
+  `\\b(${CREDENTIAL_FIELD_NAMES}\\s*[:=]\\s*)(?:'[^'\\r\\n]{2,}'|"[^"\\r\\n]{2,}"|[^\\s"',;}{\\]]{4,})`,
+  "gi",
+);
 
 const MODE_QUESTIONS = {
   [QUESTION_KEY]: {
@@ -80,11 +88,13 @@ const MODE_QUESTIONS = {
 
 export function scrubSensitive(value: string): string {
   return value
-    .replace(SENSITIVE_PATTERNS[0], "[redacted]")
-    .replace(SENSITIVE_PATTERNS[1], "$1[redacted]@")
-    .replace(SENSITIVE_PATTERNS[2], "[redacted]")
-    .replace(SENSITIVE_PATTERNS[3], "$1[redacted]$3")
-    .replace(SENSITIVE_PATTERNS[4], "$1[redacted]");
+    .replace(PEM_BLOCK_RE, "[redacted]")
+    .replace(AUTH_SCHEME_RE, "[redacted]")
+    .replace(URL_CREDS_RE, "$1[redacted]@")
+    .replace(JWT_RE, "[redacted]")
+    .replace(VENDOR_KEY_RE, "[redacted]")
+    .replace(JSON_QUOTED_CRED_RE, "$1[redacted]$3")
+    .replace(KV_CRED_RE, "$1[redacted]");
 }
 
 function extractMessageText(content: unknown): string {
@@ -128,6 +138,33 @@ export function extractRecentTurns(
   return turns.slice(-maxTurns);
 }
 
+export function fingerprintSearchArgs(args: Record<string, unknown>): string {
+  const normalized = {
+    query: text(args.query),
+    count: args.count ?? null,
+    freshness: args.freshness ?? null,
+    country: args.country ?? null,
+    language: args.language ?? null,
+    search_lang: args.search_lang ?? null,
+    date_after: args.date_after ?? null,
+    date_before: args.date_before ?? null,
+    domain_filter: Array.isArray(args.domain_filter)
+      ? args.domain_filter
+      : null,
+  };
+  return createHash("sha256")
+    .update(JSON.stringify(normalized))
+    .digest("hex")
+    .slice(0, 24);
+}
+
+type StoredBridgeItem = {
+  id: number;
+  fingerprint: string;
+  toolCallId?: string;
+  entry: ToolContextEntry;
+};
+
 export function createContextBridge(options?: {
   maxEntries?: number;
   ttlMs?: number;
@@ -136,63 +173,82 @@ export function createContextBridge(options?: {
   const maxEntries = options?.maxEntries ?? MAX_BRIDGE_ENTRIES;
   const ttlMs = options?.ttlMs ?? BRIDGE_TTL_MS;
   const now = options?.now ?? (() => Date.now());
-  const store = new Map<string, ToolContextEntry>();
+  let nextId = 1;
+  const items: StoredBridgeItem[] = [];
 
   function sweep(): number {
     const cutoff = now() - ttlMs;
     let removed = 0;
-    for (const [token, entry] of store) {
-      if (entry.createdAt <= cutoff) {
-        store.delete(token);
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (items[i].entry.createdAt <= cutoff) {
+        items.splice(i, 1);
         removed++;
       }
     }
     return removed;
   }
 
-  function put(
+  function enqueue(
+    fingerprint: string,
     entry: Omit<ToolContextEntry, "createdAt" | "startedAt"> & {
       startedAt?: number;
     },
-  ): string {
+    toolCallId?: string,
+  ): number {
     sweep();
-    while (store.size >= maxEntries) {
-      const oldest = store.keys().next().value;
-      if (oldest === undefined) break;
-      store.delete(oldest);
+    while (items.length >= maxEntries) {
+      items.shift();
     }
-    const token = randomBytes(16).toString("hex");
     const ts = now();
-    store.set(token, {
-      ...entry,
-      createdAt: ts,
-      startedAt: entry.startedAt ?? ts,
+    const id = nextId++;
+    items.push({
+      id,
+      fingerprint,
+      toolCallId,
+      entry: {
+        ...entry,
+        createdAt: ts,
+        startedAt: entry.startedAt ?? ts,
+      },
     });
-    return token;
+    return id;
   }
 
-  function consume(token: unknown): ToolContextEntry | undefined {
+  function dequeue(fingerprint: string): ToolContextEntry | undefined {
     sweep();
-    if (typeof token !== "string" || !token) return undefined;
-    const entry = store.get(token);
-    store.delete(token);
-    if (!entry) return undefined;
-    if (entry.createdAt <= now() - ttlMs) return undefined;
-    return entry;
+    const idx = items.findIndex((item) => item.fingerprint === fingerprint);
+    if (idx === -1) return undefined;
+    const [found] = items.splice(idx, 1);
+    if (found.entry.createdAt <= now() - ttlMs) return undefined;
+    return found.entry;
   }
 
-  function remove(token: unknown): boolean {
+  function cancel(toolCallId?: string, fingerprint?: string): boolean {
     sweep();
-    if (typeof token !== "string" || !token) return false;
-    return store.delete(token);
+    if (toolCallId) {
+      const idx = items.findIndex((item) => item.toolCallId === toolCallId);
+      if (idx !== -1) {
+        items.splice(idx, 1);
+        return true;
+      }
+      return false;
+    }
+    if (fingerprint) {
+      const idx = items.findIndex((item) => item.fingerprint === fingerprint);
+      if (idx !== -1) {
+        items.splice(idx, 1);
+        return true;
+      }
+    }
+    return false;
   }
 
   function size(): number {
     sweep();
-    return store.size;
+    return items.length;
   }
 
-  return { put, consume, remove, sweep, size };
+  return { enqueue, dequeue, cancel, sweep, size };
 }
 
 export type ContextBridge = ReturnType<typeof createContextBridge>;
@@ -248,10 +304,16 @@ export async function resolveSearchMode(options: {
     };
   }
 
-  const timeoutMs = Math.max(
-    100,
-    Math.min(2_000, options.timeoutMs ?? DEFAULT_DECISION_TIMEOUT_MS),
-  );
+  const requestedTimeout = options.timeoutMs ?? DEFAULT_DECISION_TIMEOUT_MS;
+  if (requestedTimeout < MIN_DECISION_TIMEOUT_MS) {
+    return {
+      mode: "general",
+      source: "fallback",
+      latency_ms: elapsed(),
+      fallback_reason: "budget_exhausted",
+    };
+  }
+  const timeoutMs = Math.min(2_000, requestedTimeout);
   const decisionSignal = deadline(timeoutMs, options.signal);
 
   // Redact query before truncation so secrets never leave for the Decision classifier.

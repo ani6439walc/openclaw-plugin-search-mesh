@@ -406,22 +406,23 @@ it("bridges recent 5 turns via before_tool_call opaque _smCtxId into Decision AP
     matcher: ["web_search"],
   });
 
+  const hookParams = { query: "TS7 isolatedDeclarations" };
   const hookResult = await hooks.get("before_tool_call")!.handler(
-    { toolName: "web_search", params: { query: "TS7 isolatedDeclarations" } },
+    { toolName: "web_search", params: hookParams, toolCallId: "tc-1" },
     {
       sessionKey: "agent:main:test",
       agentId: "main",
       toolName: "web_search",
+      toolCallId: "tc-1",
     },
   );
   expect(getSessionMessages).toHaveBeenCalledWith({
     sessionKey: "agent:main:test",
     limit: 15,
   });
-  expect(typeof hookResult.params._smCtxId).toBe("string");
-  expect(JSON.stringify(hookResult.params)).not.toContain(
-    "TypeScript compiler",
-  );
+  // Hook must never mutate event.params or inject any host-visible bridge key
+  expect(hookResult).toBeUndefined();
+  expect(Object.keys(hookParams)).toEqual(["query"]);
 
   vi.stubGlobal(
     "fetch",
@@ -445,29 +446,28 @@ it("bridges recent 5 turns via before_tool_call opaque _smCtxId into Decision AP
     }),
   );
 
-  const out = await search.execute(hookResult.params);
+  const out = await search.execute(hookParams);
   expect(out.mode_used).toBe("tech");
   expect(out.mode_decision).toMatchObject({
     mode: "tech",
     source: "decision",
     confidence: 0.92,
   });
-  // _smCtxId must never enter ignored_params
   expect(out.ignored_params).toBeUndefined();
   expect(debug).toHaveBeenCalledWith(
     expect.stringContaining("mode=tech mode_source=decision"),
   );
 
-  // after_tool_call cleanup is safe even after consume
+  // after_tool_call cleanup is safe even after dequeue
   hooks
     .get("after_tool_call")!
     .handler(
-      { toolName: "web_search", params: hookResult.params },
-      { toolName: "web_search" },
+      { toolName: "web_search", params: hookParams, toolCallId: "tc-1" },
+      { toolName: "web_search", toolCallId: "tc-1" },
     );
 });
 
-it("does not attach _smCtxId or fetch history when another web_search provider is active", async () => {
+it("does not enqueue context or fetch history when another web_search provider is active", async () => {
   for (const searchProvider of [null, "brave"] as const) {
     const getSessionMessages = vi.fn();
     const { hooks } = registerProviders({
@@ -484,7 +484,7 @@ it("does not attach _smCtxId or fetch history when another web_search provider i
       },
     );
     expect(result).toBeUndefined();
-    expect("_smCtxId" in params).toBe(false);
+    expect(Object.keys(params)).toEqual(["query"]);
     expect(getSessionMessages).not.toHaveBeenCalled();
   }
 });
@@ -512,17 +512,18 @@ it("bounds stalled getSessionMessages reads under HISTORY_READ_TIMEOUT_MS and fa
   );
   await vi.advanceTimersByTimeAsync(500);
   const res = await pending;
-  expect(typeof res.params._smCtxId).toBe("string");
+  expect(res).toBeUndefined();
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
-it("synthesizes non-Gemini results into kind: answer via utility model and degrades to results on failure or budget overflow", async () => {
+it("synthesizes non-Gemini results into kind: answer via utility model and preserves metadata + ignored notices on fallback results", async () => {
   const complete = vi.fn(async (params: any) => {
     expect(params.useUtilityModel).toBe(true);
     expect(params.purpose).toBe("search-mesh.answer-synthesis");
     return {
       text: "Scaling laws show predictable loss curves [1].",
+      stopReason: "stop",
     };
   });
   const { search } = registerProviders({ llm: { complete } });
@@ -541,6 +542,7 @@ it("synthesizes non-Gemini results into kind: answer via utility model and degra
                 title: "Scaling Paper",
                 abstract: "Loss scales as a power law.",
                 authors: ["Alice"],
+                ids: { doi: ["10.48550/arXiv.2601.00001"] },
                 createdDate: "2026-01-15",
               },
             ],
@@ -560,21 +562,37 @@ it("synthesizes non-Gemini results into kind: answer via utility model and degra
   expect(answer.citations).toEqual([
     { url: "https://arxiv.org/abs/2601.00001", title: "Scaling Paper" },
   ]);
+  expect(answer.content).toContain(
+    "Scaling laws show predictable loss curves [1].",
+  );
+  expect(answer.content).toContain("DOI: 10.48550/arXiv.2601.00001");
+  expect(answer.content).toContain("PDF: https://arxiv.org/pdf/2601.00001");
   expect(answer.content).toMatch(
-    /^Scaling laws show predictable loss curves \[1\]\.\n\n\[mode=academic\(explicit\) \| engine=firecrawl \| synth=utility \| trace=firecrawl:ok \| sources=1 \| dates=2026-01-15 \| took=\d+ms\]$/,
+    /\[mode=academic\(explicit\) \| engine=firecrawl \| synth=utility \| trace=firecrawl:ok \| sources=1 \| dates=2026-01-15 \| took=\d+ms\]$/,
   );
 
-  // Degrade to kind: results if utility model throws
+  // Degrade to kind: results if utility model throws — academic metadata & ignored notice survive in snippet
   complete.mockRejectedValueOnce(new Error("utility unavailable"));
   const degraded = await search.execute({
     query: "scaling laws 2",
     mode: "academic",
+    ui_lang: "en",
   });
   expect("content" in degraded).toBe(false);
   expect(degraded.results).toHaveLength(1);
+  expect(degraded.results[0].snippet).toContain(
+    "DOI: 10.48550/arXiv.2601.00001",
+  );
+  expect(degraded.results[0].snippet).toContain(
+    "PDF: https://arxiv.org/pdf/2601.00001",
+  );
+  expect(degraded.results[0].snippet).toContain("[ignored=ui_lang]");
 
   // Degrade to kind: results if synthesized content exceeds MAX_ANSWER_OUTPUT_BUDGET
-  complete.mockResolvedValueOnce({ text: "x".repeat(20_100) });
+  complete.mockResolvedValueOnce({
+    text: `${"x".repeat(20_100)} [1]`,
+    stopReason: "stop",
+  });
   const overBudget = await search.execute({
     query: "scaling laws 3",
     mode: "academic",
@@ -726,7 +744,12 @@ it("falls back to results shape when Gemini fails", async () => {
   expect(out).toMatchObject({
     engine_used: "searxng",
     ignored_params: ["country", "ui_lang"],
-    results: [sample],
+    results: [
+      {
+        ...sample,
+        snippet: `${sample.snippet} | [ignored=country,ui_lang]`,
+      },
+    ],
   });
   expect("content" in out).toBe(false);
   expect(debug).toHaveBeenCalledWith(

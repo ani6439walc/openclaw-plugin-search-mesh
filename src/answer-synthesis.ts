@@ -26,6 +26,8 @@ export type SynthesizableResult = {
 
 type LlmRuntime = Pick<OpenClawPluginApi["runtime"]["llm"], "complete">;
 
+const COMPLETE_STOP_REASONS = new Set([undefined, "stop", "end_turn"]);
+
 export function formatTrace(trace: Trace): string {
   return trace.map((step) => `${step.engine}:${step.status}`).join(",");
 }
@@ -81,6 +83,76 @@ export function buildAnswerFootnote(options: {
     parts.push(`ignored=${options.ignoredParams.join(",")}`);
   }
   return `[${parts.join(" | ")}]`;
+}
+
+export function hasValidCitations(
+  synthesized: string,
+  resultCount: number,
+): boolean {
+  if (resultCount <= 0) return false;
+  const matches = [...synthesized.matchAll(/\[(\d{1,3})\]/g)];
+  if (matches.length === 0) return false;
+  let hasInRange = false;
+  for (const match of matches) {
+    const idx = Number(match[1]);
+    if (!Number.isInteger(idx) || idx < 1 || idx > resultCount) {
+      return false;
+    }
+    hasInRange = true;
+  }
+  return hasInRange;
+}
+
+export function formatStructuredMetadataSuffix(
+  mode: SearchMode,
+  results: readonly SynthesizableResult[],
+): string {
+  if (mode !== "academic" && mode !== "images") return "";
+  const lines: string[] = [];
+  for (let i = 0; i < results.length; i++) {
+    const r = results[i];
+    if (mode === "academic") {
+      const meta: string[] = [];
+      if (r.authors?.length)
+        meta.push(`Authors: ${r.authors.slice(0, 5).join(", ")}`);
+      if (r.venue) meta.push(`Venue: ${r.venue}`);
+      if (r.doi) meta.push(`DOI: ${r.doi}`);
+      if (r.pdf_url) meta.push(`PDF: ${r.pdf_url}`);
+      if (meta.length > 0) {
+        lines.push(`[${i + 1}] ${r.title} — ${meta.join(" | ")}`);
+      }
+    } else if (mode === "images") {
+      const img = r.img_src || r.url;
+      const meta: string[] = [`Image: ${img}`];
+      if (r.resolution) meta.push(`Resolution: ${r.resolution}`);
+      lines.push(`[${i + 1}] ${r.title || img} — ${meta.join(" | ")}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+export function enrichResultSnippetForHost(
+  row: SynthesizableResult,
+  mode: SearchMode,
+  ignoredNotice?: string,
+): string {
+  const extras: string[] = [];
+  if (mode === "academic") {
+    if (row.authors?.length)
+      extras.push(`Authors: ${row.authors.slice(0, 5).join(", ")}`);
+    if (row.venue) extras.push(`Venue: ${row.venue}`);
+    if (row.doi) extras.push(`DOI: ${row.doi}`);
+    if (row.pdf_url) extras.push(`PDF: ${row.pdf_url}`);
+  } else if (mode === "images") {
+    if (row.img_src) extras.push(`Image: ${row.img_src}`);
+    if (row.resolution) extras.push(`Resolution: ${row.resolution}`);
+  }
+  const parts = [
+    row.snippet,
+    ...extras,
+    ...(ignoredNotice ? [ignoredNotice] : []),
+  ].filter(Boolean);
+  return parts.join(" | ").slice(0, 1_500);
 }
 
 function buildSystemPrompt(mode: SearchMode): string {
@@ -172,11 +244,24 @@ export async function synthesizeAnswer(options: {
         signal: synthSignal,
       }),
     );
-    if (result?.stopReason === "error" || result?.stopReason === "aborted") {
+    // Require a complete stop reason (reject length/max_tokens/error/aborted/tool_use).
+    if (!COMPLETE_STOP_REASONS.has(result?.stopReason)) {
       return undefined;
     }
     const synthesized = text(result?.text);
-    return synthesized || undefined;
+    if (
+      !synthesized ||
+      !hasValidCitations(synthesized, options.results.length)
+    ) {
+      return undefined;
+    }
+    const structuredSuffix = formatStructuredMetadataSuffix(
+      options.mode,
+      options.results,
+    );
+    return structuredSuffix
+      ? `${synthesized}\n\n${structuredSuffix}`
+      : synthesized;
   } catch {
     options.signal?.throwIfAborted();
     return undefined;

@@ -6,6 +6,7 @@ import { markdownToText } from "openclaw/plugin-sdk/provider-web-fetch";
 import { Type } from "typebox";
 import {
   buildAnswerFootnote,
+  enrichResultSnippetForHost,
   formatTrace,
   synthesizeAnswer,
   UTILITY_SYNTHESIS_TIMEOUT_MS,
@@ -14,6 +15,7 @@ import { fetchModes, runFetch } from "./src/fetch.js";
 import {
   createContextBridge,
   extractRecentTurns,
+  fingerprintSearchArgs,
   HISTORY_READ_TIMEOUT_MS,
   resolveSearchMode,
   type ModeDecisionTrace,
@@ -30,7 +32,6 @@ import {
 import { abortable, deadline, settings, text } from "./src/shared.js";
 
 const id = "search-mesh";
-const CTX_PARAM_KEY = "_smCtxId";
 const SESSION_MESSAGES_LIMIT = 15;
 
 const searchDescription =
@@ -168,7 +169,8 @@ export default definePluginEntry({
       api.on(
         "before_tool_call",
         async (event, ctx) => {
-          // Only attach bridge context when search-mesh is the active web_search provider.
+          // Only collect bridge context when search-mesh is the active web_search provider.
+          // Never mutate event.params so no internal bridge key leaks to host records or other providers.
           if (
             event.toolName !== "web_search" ||
             !isSearchMeshWebSearchActive(api) ||
@@ -198,27 +200,30 @@ export default definePluginEntry({
               // Fail-open: proceed without conversation turns.
             }
           }
-          const token = contextBridge.put({
-            sessionKey: ctx.sessionKey,
-            agentId: ctx.agentId,
-            recentTurns,
-            startedAt,
-          });
-          return {
-            params: {
-              ...event.params,
-              [CTX_PARAM_KEY]: token,
+          const fingerprint = fingerprintSearchArgs(event.params ?? {});
+          contextBridge.enqueue(
+            fingerprint,
+            {
+              sessionKey: ctx.sessionKey,
+              agentId: ctx.agentId,
+              recentTurns,
+              startedAt,
             },
-          };
+            ctx.toolCallId ?? event.toolCallId,
+          );
+          return;
         },
         { matcher: ["web_search"] },
       );
 
       api.on(
         "after_tool_call",
-        (event) => {
+        (event, ctx) => {
           if (event.toolName !== "web_search") return;
-          contextBridge.remove(event.params?.[CTX_PARAM_KEY]);
+          contextBridge.cancel(
+            ctx.toolCallId ?? event.toolCallId,
+            fingerprintSearchArgs(event.params ?? {}),
+          );
         },
         { matcher: ["web_search"] },
       );
@@ -230,30 +235,31 @@ export default definePluginEntry({
         description: searchDescription,
         parameters: providerSearchParameters,
         execute: async (args, context) => {
-          // Immediately strip internal bridge nonce so it never enters ignored_params or cache keys.
-          const { [CTX_PARAM_KEY]: ctxToken, ...cleanArgs } = args;
-          const toolCtx = contextBridge.consume(ctxToken);
+          const toolCtx =
+            args.mode === undefined
+              ? contextBridge.dequeue(fingerprintSearchArgs(args))
+              : undefined;
           const startedAt = toolCtx?.startedAt ?? Date.now();
 
-          const queryText = text(cleanArgs.query);
+          const queryText = text(args.query);
           let modeDecision: ModeDecisionTrace | undefined;
-          let effectiveArgs = cleanArgs;
+          let effectiveArgs = args;
           if (queryText) {
             const decisionBudgetMs = Math.max(
               0,
               TOTAL_SEARCH_BUDGET_MS - (Date.now() - startedAt),
             );
             modeDecision = await resolveSearchMode({
-              explicitMode: cleanArgs.mode,
+              explicitMode: args.mode,
               query: queryText,
-              filters: extractValidatedDecisionFilters(cleanArgs),
+              filters: extractValidatedDecisionFilters(args),
               context: toolCtx,
               decisions: api.runtime?.decisions,
               signal: context?.signal,
               timeoutMs: Math.min(1_800, decisionBudgetMs),
             });
-            if (cleanArgs.mode === undefined) {
-              effectiveArgs = { ...cleanArgs, mode: modeDecision.mode };
+            if (args.mode === undefined) {
+              effectiveArgs = { ...args, mode: modeDecision.mode };
             }
           }
 
@@ -322,8 +328,14 @@ export default definePluginEntry({
               (total, row) => total + row.url.length,
               0,
             );
+            const citationTitleChars = output.results.reduce(
+              (total, row) => total + maxSanitizedContentLength(row.title),
+              0,
+            );
             if (
-              citationUrlChars + maxSanitizedContentLength(content) <=
+              citationUrlChars +
+                citationTitleChars +
+                maxSanitizedContentLength(content) <=
               MAX_ANSWER_OUTPUT_BUDGET
             ) {
               return {
@@ -344,10 +356,18 @@ export default definePluginEntry({
               };
             }
           }
+          const ignoredNotice = output.ignored_params.length
+            ? `[ignored=${output.ignored_params.join(",")}]`
+            : undefined;
           return {
             ...output,
-            results: output.results.map((row) => ({
+            results: output.results.map((row, index) => ({
               ...row,
+              snippet: enrichResultSnippetForHost(
+                row,
+                output.mode_used,
+                index === 0 ? ignoredNotice : undefined,
+              ),
               published: row.published_at,
             })),
           };

@@ -734,8 +734,10 @@ function engineIgnoredParams(
     if (search.language && !toFirecrawlLanguage(search.language)) {
       ignored.push(languageSourceKey);
     }
-    if (search.mode === "images" && search.freshness !== "any") {
-      ignored.push("freshness");
+    if (search.mode === "images") {
+      if (search.freshness !== "any") ignored.push("freshness");
+      if (search.dateAfter) ignored.push("date_after");
+      if (search.dateBefore) ignored.push("date_before");
     }
   } else if (engine === "brave") {
     if (search.country && !toBraveCountry(search.country)) {
