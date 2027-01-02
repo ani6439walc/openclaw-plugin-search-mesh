@@ -1,6 +1,6 @@
 import { isBlockedHostnameOrIp } from "openclaw/plugin-sdk/ssrf-runtime";
 import { anySearchRest } from "./anysearch.js";
-import { braveSearch, toBraveLanguage } from "./brave.js";
+import { braveSearch, toBraveCountry, toBraveLanguage } from "./brave.js";
 import type { ModeDecisionTrace } from "./mode-router.js";
 import {
   abortable,
@@ -87,6 +87,8 @@ export type SearchOutput = {
   fallback_trace: Trace;
   ignored_params: string[];
   results: Result[];
+  raw_count?: number;
+  cached?: boolean;
   summary?: string;
 };
 
@@ -325,7 +327,7 @@ function hostMatchesDomainFilter(hostname: string, domains: string[]): boolean {
   );
 }
 
-function extractPublishedIsoDate(published: string): string | undefined {
+export function extractPublishedIsoDate(published: string): string | undefined {
   const trimmed = published.trim();
   if (!trimmed) return undefined;
   const isoPrefix = /^(\d{4}-\d{2}-\d{2})(?:$|[T\s])/.exec(trimmed);
@@ -522,8 +524,12 @@ async function firecrawl(key: string, search: Search, signal: AbortSignal) {
     const fromDate =
       dateAfter ??
       (freshness !== "any" ? freshnessToFromIsoDate(freshness) : undefined);
-    if (fromDate) {
-      body.date = { from: fromDate };
+    const toDate = dateBefore;
+    if (fromDate || toDate) {
+      body.date = {
+        ...(fromDate ? { from: fromDate } : {}),
+        ...(toDate ? { to: toDate } : {}),
+      };
     }
   } else if (source === "web" || source === "news") {
     let tbs: string | undefined;
@@ -706,7 +712,18 @@ function engineIgnoredParams(
   languageSourceKey: "language" | "search_lang",
 ): string[] {
   const ignored: string[] = [];
-  if (engine === "anysearch" || engine === "searxng") {
+  if (engine === "anysearch") {
+    if (
+      search.country &&
+      (!search.language || languageHasRegion(search.language))
+    ) {
+      ignored.push("country");
+    }
+    // AnySearch REST has no native time-range / freshness parameter.
+    if (search.freshness !== "any") ignored.push("freshness");
+    if (search.dateAfter) ignored.push("date_after");
+    if (search.dateBefore) ignored.push("date_before");
+  } else if (engine === "searxng") {
     if (
       search.country &&
       (!search.language || languageHasRegion(search.language))
@@ -717,12 +734,53 @@ function engineIgnoredParams(
     if (search.language && !toFirecrawlLanguage(search.language)) {
       ignored.push(languageSourceKey);
     }
+    if (search.mode === "images" && search.freshness !== "any") {
+      ignored.push("freshness");
+    }
   } else if (engine === "brave") {
+    if (search.country && !toBraveCountry(search.country)) {
+      ignored.push("country");
+    }
     if (search.language && !toBraveLanguage(search.language)) {
       ignored.push(languageSourceKey);
     }
   }
   return ignored;
+}
+
+export function extractValidatedDecisionFilters(
+  args: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const filters: Record<string, unknown> = {};
+  if (
+    typeof args.freshness === "string" &&
+    (freshnessOptions as readonly string[]).includes(args.freshness) &&
+    args.freshness !== "any"
+  ) {
+    filters.freshness = args.freshness;
+  }
+  if (typeof args.date_after === "string") {
+    const valid = parseCalendarIsoDate(args.date_after.trim());
+    if (valid && Number(valid.slice(0, 4)) >= 1970) filters.date_after = valid;
+  }
+  if (typeof args.date_before === "string") {
+    const valid = parseCalendarIsoDate(args.date_before.trim());
+    if (valid && Number(valid.slice(0, 4)) >= 1970) filters.date_before = valid;
+  }
+  const country = normalizeCountry(args.country);
+  if (country) filters.country = country;
+  const language =
+    normalizeLanguage(args.language) ?? normalizeLanguage(args.search_lang);
+  if (language) filters.language = language;
+  if (Array.isArray(args.domain_filter) && args.domain_filter.length > 0) {
+    try {
+      const domains = parseDomainFilter(args.domain_filter);
+      if (domains?.length) filters.domain_filter = domains.slice(0, 5);
+    } catch {
+      // Omit invalid domains from classifier state; full validation runs in search().
+    }
+  }
+  return Object.keys(filters).length > 0 ? filters : undefined;
 }
 
 function mergeIgnored(base: string[], extra: string[]): string[] {
@@ -833,6 +891,7 @@ export function createSearch() {
         baseIgnored,
         engineIgnoredParams(cloned.engine_used, search, languageSourceKey),
       );
+      cloned.cached = true;
       if (options?.modeDecision) {
         cloned.mode_decision = options.modeDecision;
       }
@@ -856,32 +915,6 @@ export function createSearch() {
     const fallback_trace: Trace = [];
     for (const engine of order) {
       parent?.throwIfAborted();
-      if (chain.aborted) break;
-
-      let apiKey: string | undefined;
-      if (engine === "gemini") {
-        apiKey = await resolveOptionalKey(settings, "geminiApiKey");
-        if (!apiKey) {
-          fallback_trace.push({ engine, status: "skipped:no_key" });
-          continue;
-        }
-      } else if (engine === "brave") {
-        apiKey = await resolveOptionalKey(settings, "braveApiKey");
-        if (!apiKey) {
-          fallback_trace.push({ engine, status: "skipped:no_key" });
-          continue;
-        }
-      } else if (engine === "firecrawl") {
-        apiKey = await resolveOptionalKey(settings, "firecrawlApiKey");
-        if (!apiKey) {
-          fallback_trace.push({ engine, status: "skipped:no_key" });
-          continue;
-        }
-      } else if (engine === "anysearch") {
-        apiKey = await resolveOptionalKey(settings, "anySearchApiKey");
-      }
-
-      parent?.throwIfAborted();
       const remainingMs = deadlineAt - Date.now();
       if (remainingMs <= 0 || chain.aborted) break;
       const engineTimeout = Math.min(ENGINE_TIMEOUT_MS[engine], remainingMs);
@@ -890,9 +923,13 @@ export function createSearch() {
       try {
         const payload = await abortable(signal, async () => {
           if (engine === "gemini") {
-            return gemini(apiKey!, settings, search, signal);
+            const apiKey = await resolveOptionalKey(settings, "geminiApiKey");
+            if (!apiKey) throw new Failure("skipped:no_key");
+            return gemini(apiKey, settings, search, signal);
           }
           if (engine === "brave") {
+            const apiKey = await resolveOptionalKey(settings, "braveApiKey");
+            if (!apiKey) throw new Failure("skipped:no_key");
             return braveSearch(
               {
                 query: withSiteClause(query, domainFilter),
@@ -902,12 +939,16 @@ export function createSearch() {
                 dateBefore,
                 country,
                 language,
-                apiKey: apiKey!,
+                apiKey,
               },
               signal,
             );
           }
           if (engine === "anysearch") {
+            const apiKey = await resolveOptionalKey(
+              settings,
+              "anySearchApiKey",
+            );
             const results = await anySearchRest(
               {
                 query: withSiteClause(query, domainFilter),
@@ -921,7 +962,12 @@ export function createSearch() {
             return { results };
           }
           if (engine === "firecrawl") {
-            return firecrawl(apiKey!, search, signal);
+            const apiKey = await resolveOptionalKey(
+              settings,
+              "firecrawlApiKey",
+            );
+            if (!apiKey) throw new Failure("skipped:no_key");
+            return firecrawl(apiKey, search, signal);
           }
           return searxng(settings, search, signal);
         });
@@ -952,6 +998,8 @@ export function createSearch() {
           fallback_trace,
           ignored_params,
           results,
+          raw_count: payload.results.length,
+          cached: false,
           ...(summary ? { summary } : {}),
         };
         cache.set(cacheKey, {

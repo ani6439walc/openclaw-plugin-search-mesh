@@ -4,21 +4,30 @@ import {
 } from "openclaw/plugin-sdk/plugin-entry";
 import { markdownToText } from "openclaw/plugin-sdk/provider-web-fetch";
 import { Type } from "typebox";
+import {
+  buildAnswerFootnote,
+  formatTrace,
+  synthesizeAnswer,
+  UTILITY_SYNTHESIS_TIMEOUT_MS,
+} from "./src/answer-synthesis.js";
 import { fetchModes, runFetch } from "./src/fetch.js";
 import {
   createContextBridge,
   extractRecentTurns,
+  HISTORY_READ_TIMEOUT_MS,
   resolveSearchMode,
   type ModeDecisionTrace,
 } from "./src/mode-router.js";
 import {
   createSearch,
+  extractPublishedIsoDate,
+  extractValidatedDecisionFilters,
   freshnessOptions,
   MAX_ANSWER_OUTPUT_BUDGET,
   searchModes,
   TOTAL_SEARCH_BUDGET_MS,
 } from "./src/search.js";
-import { settings, text, type Trace } from "./src/shared.js";
+import { abortable, deadline, settings, text } from "./src/shared.js";
 
 const id = "search-mesh";
 const CTX_PARAM_KEY = "_smCtxId";
@@ -78,10 +87,6 @@ const providerFetchParameters = Type.Object(
   { additionalProperties: false },
 );
 
-function formatTrace(trace: Trace): string {
-  return trace.map((step) => `${step.engine}:${step.status}`).join(",");
-}
-
 function formatModeDebug(decision: ModeDecisionTrace): string {
   const parts = [
     `mode=${decision.mode}`,
@@ -106,38 +111,26 @@ function maxSanitizedContentLength(value: string): number {
   return value.length + delimiterCount * 22;
 }
 
-function buildAnswerFootnote(
-  mode: string,
-  trace: Trace,
-  ignoredParams: string[],
-): string {
-  const parts = [
-    `engine=gemini`,
-    `mode=${mode}`,
-    `trace=${formatTrace(trace)}`,
-  ];
-  if (ignoredParams.length > 0) {
-    parts.push(`ignored=${ignoredParams.join(",")}`);
+function computeDateRange(
+  results: readonly { published_at?: string }[],
+): { min: string; max: string } | undefined {
+  let min: string | undefined;
+  let max: string | undefined;
+  for (const row of results) {
+    if (!row.published_at) continue;
+    const iso = extractPublishedIsoDate(row.published_at);
+    if (!iso) continue;
+    if (!min || iso < min) min = iso;
+    if (!max || iso > max) max = iso;
   }
-  return `[${parts.join(" | ")}]`;
+  return min && max ? { min, max } : undefined;
 }
 
-function extractFilterSummary(
-  args: Record<string, unknown>,
-): Record<string, unknown> | undefined {
-  const summary: Record<string, unknown> = {};
-  for (const key of [
-    "freshness",
-    "domain_filter",
-    "date_after",
-    "date_before",
-    "country",
-    "language",
-    "search_lang",
-  ] as const) {
-    if (args[key] !== undefined) summary[key] = args[key];
-  }
-  return Object.keys(summary).length > 0 ? summary : undefined;
+function isSearchMeshWebSearchActive(api: OpenClawPluginApi): boolean {
+  const cfg = api.runtime?.config?.current?.() ?? api.config;
+  const webSearch = cfg?.tools?.web?.search;
+  if (webSearch?.enabled === false) return false;
+  return webSearch?.provider === id;
 }
 
 function provider(key: "geminiApiKey" | "firecrawlApiKey") {
@@ -175,17 +168,31 @@ export default definePluginEntry({
       api.on(
         "before_tool_call",
         async (event, ctx) => {
-          if (event.params?.mode !== undefined) return;
+          // Only attach bridge context when search-mesh is the active web_search provider.
+          if (
+            event.toolName !== "web_search" ||
+            !isSearchMeshWebSearchActive(api) ||
+            event.params?.mode !== undefined
+          ) {
+            return;
+          }
+          const startedAt = Date.now();
           let recentTurns: ReturnType<typeof extractRecentTurns> = [];
           if (
             ctx.sessionKey &&
             typeof api.runtime?.subagent?.getSessionMessages === "function"
           ) {
+            const historySignal = deadline(
+              HISTORY_READ_TIMEOUT_MS,
+              ctx.abortSignal,
+            );
             try {
-              const history = await api.runtime.subagent.getSessionMessages({
-                sessionKey: ctx.sessionKey,
-                limit: SESSION_MESSAGES_LIMIT,
-              });
+              const history = await abortable(historySignal, () =>
+                api.runtime.subagent.getSessionMessages({
+                  sessionKey: ctx.sessionKey!,
+                  limit: SESSION_MESSAGES_LIMIT,
+                }),
+              );
               recentTurns = extractRecentTurns(history?.messages);
             } catch {
               // Fail-open: proceed without conversation turns.
@@ -195,6 +202,7 @@ export default definePluginEntry({
             sessionKey: ctx.sessionKey,
             agentId: ctx.agentId,
             recentTurns,
+            startedAt,
           });
           return {
             params: {
@@ -209,6 +217,7 @@ export default definePluginEntry({
       api.on(
         "after_tool_call",
         (event) => {
+          if (event.toolName !== "web_search") return;
           contextBridge.remove(event.params?.[CTX_PARAM_KEY]);
         },
         { matcher: ["web_search"] },
@@ -221,22 +230,27 @@ export default definePluginEntry({
         description: searchDescription,
         parameters: providerSearchParameters,
         execute: async (args, context) => {
-          const startedAt = Date.now();
           // Immediately strip internal bridge nonce so it never enters ignored_params or cache keys.
           const { [CTX_PARAM_KEY]: ctxToken, ...cleanArgs } = args;
           const toolCtx = contextBridge.consume(ctxToken);
+          const startedAt = toolCtx?.startedAt ?? Date.now();
 
           const queryText = text(cleanArgs.query);
           let modeDecision: ModeDecisionTrace | undefined;
           let effectiveArgs = cleanArgs;
           if (queryText) {
+            const decisionBudgetMs = Math.max(
+              0,
+              TOTAL_SEARCH_BUDGET_MS - (Date.now() - startedAt),
+            );
             modeDecision = await resolveSearchMode({
               explicitMode: cleanArgs.mode,
               query: queryText,
-              filters: extractFilterSummary(cleanArgs),
+              filters: extractValidatedDecisionFilters(cleanArgs),
               context: toolCtx,
               decisions: api.runtime?.decisions,
               signal: context?.signal,
+              timeoutMs: Math.min(1_800, decisionBudgetMs),
             });
             if (cleanArgs.mode === undefined) {
               effectiveArgs = { ...cleanArgs, mode: modeDecision.mode };
@@ -244,7 +258,7 @@ export default definePluginEntry({
           }
 
           const remainingBudgetMs = Math.max(
-            1,
+            0,
             TOTAL_SEARCH_BUDGET_MS - (Date.now() - startedAt),
           );
           const output = await search(
@@ -253,19 +267,57 @@ export default definePluginEntry({
             context?.signal,
             { budgetMs: remainingBudgetMs, modeDecision },
           );
+          let synth: "native" | "utility" | undefined;
+          let answerText = "";
+          if (output.engine_used === "gemini" && output.summary) {
+            synth = "native";
+            answerText = output.summary;
+          } else if (
+            output.engine_used &&
+            output.results.length > 0 &&
+            typeof api.runtime?.llm?.complete === "function"
+          ) {
+            const synthBudgetMs = Math.min(
+              UTILITY_SYNTHESIS_TIMEOUT_MS,
+              Math.max(0, TOTAL_SEARCH_BUDGET_MS - (Date.now() - startedAt)),
+            );
+            const synthesized = await synthesizeAnswer({
+              query: queryText,
+              mode: output.mode_used,
+              results: output.results,
+              llm: api.runtime.llm,
+              agentId: toolCtx?.agentId,
+              signal: context?.signal,
+              timeoutMs: synthBudgetMs,
+            });
+            if (synthesized) {
+              synth = "utility";
+              answerText = synthesized;
+            }
+          }
+
           const modeDebug = output.mode_decision
             ? `${formatModeDebug(output.mode_decision)} `
             : `mode=${output.mode_used} `;
           api.logger?.debug?.(
-            `search-mesh web_search: ${modeDebug}engine_used=${output.engine_used ?? "none"} fallback_trace=${formatTrace(output.fallback_trace)} ignored_params=${output.ignored_params.length ? output.ignored_params.join(",") : "none"}`,
+            `search-mesh web_search: ${modeDebug}engine_used=${output.engine_used ?? "none"} synth=${synth ?? "none"} fallback_trace=${formatTrace(output.fallback_trace)} ignored_params=${output.ignored_params.length ? output.ignored_params.join(",") : "none"}`,
           );
-          if (output.engine_used === "gemini" && output.summary) {
-            const note = buildAnswerFootnote(
-              output.mode_used,
-              output.fallback_trace,
-              output.ignored_params,
-            );
-            const content = `${output.summary}\n\n${note}`;
+
+          if (synth && answerText && output.engine_used) {
+            const note = buildAnswerFootnote({
+              mode: output.mode_used,
+              modeDecision: output.mode_decision,
+              engine: output.engine_used,
+              synth,
+              trace: output.fallback_trace,
+              keptCount: output.results.length,
+              rawCount: output.raw_count ?? output.results.length,
+              dates: computeDateRange(output.results),
+              tookMs: Date.now() - startedAt,
+              cached: output.cached === true,
+              ignoredParams: output.ignored_params,
+            });
+            const content = `${answerText}\n\n${note}`;
             const citationUrlChars = output.results.reduce(
               (total, row) => total + row.url.length,
               0,

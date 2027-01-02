@@ -28,7 +28,10 @@ describe("extractRecentTurns", () => {
         ],
       },
       { role: "user", content: "Turn 5 with Bearer abcdef1234567890" },
-      { role: "assistant", content: "Turn 6 with api_key=supersecretvalue123" },
+      {
+        role: "assistant",
+        content: 'Turn 6 {"api_key": "supersecretvalue123", "ok": true}',
+      },
       {
         role: "user",
         content: [
@@ -50,9 +53,58 @@ describe("extractRecentTurns", () => {
     expect(turns[0].text).toBe("Turn 3");
     expect(turns[1].text).toBe("Turn 4 answer");
     expect(turns[2].text).toBe("Turn 5 with [redacted]");
-    expect(turns[3].text).toBe("Turn 6 with [redacted]");
+    expect(turns[3].text).toBe('Turn 6 {"api_key": "[redacted]", "ok": true}');
     expect(turns[4].text.length).toBeLessThanOrEqual(300);
     expect(turns[4].text).toMatch(/^Turn 7 x+$/);
+  });
+
+  it("redacts credentials in query and recentTurns in the payload sent to Decision evaluate", async () => {
+    let seenState: Record<string, unknown> | undefined;
+    const evaluate = vi.fn<DecisionRuntimeV1["evaluate"]>(async (batch) => {
+      seenState = batch.state as Record<string, unknown>;
+      return {
+        status: "ok",
+        result: {
+          model: "test",
+          answers: {
+            search_mode: {
+              type: "choice",
+              choice: "tech",
+              probabilities: { tech: 0.9 },
+              confidence: 0.9,
+            },
+          },
+        },
+        provenance: { provider: "test", model: "test" },
+      } as Awaited<ReturnType<DecisionRuntimeV1["evaluate"]>>;
+    });
+
+    await resolveSearchMode({
+      explicitMode: undefined,
+      query:
+        "debug https://alice:secretpass@api.example.com with Bearer tok_1234567890",
+      filters: { language: "en" },
+      context: {
+        sessionKey: "s1",
+        agentId: "main",
+        recentTurns: extractRecentTurns([
+          { role: "user", content: '{"password": "mysecretpassword"}' },
+        ]),
+        createdAt: Date.now(),
+        startedAt: Date.now(),
+      },
+      decisions: { evaluate },
+    });
+
+    const serialized = JSON.stringify(seenState);
+    expect(serialized).not.toContain("secretpass");
+    expect(serialized).not.toContain("tok_1234567890");
+    expect(serialized).not.toContain("mysecretpassword");
+    expect(seenState).toMatchObject({
+      query: "debug https://[redacted]@api.example.com with [redacted]",
+      filters: { language: "en" },
+      recentTurns: [{ role: "user", text: '{"password": "[redacted]"}' }],
+    });
   });
 });
 

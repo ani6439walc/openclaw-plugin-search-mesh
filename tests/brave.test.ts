@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   braveSearch,
+  toBraveCountry,
   toBraveFreshness,
   toBraveLanguage,
 } from "../src/brave.js";
@@ -87,15 +88,47 @@ describe("Brave Web Search API", () => {
     );
   });
 
-  it("maps BCP-47 languages to Brave search_lang", () => {
+  it("maps BCP-47 languages and countries to Brave allowlists and omits unsupported locales", async () => {
     expect(toBraveLanguage("zh-TW")).toBe("zh-hant");
     expect(toBraveLanguage("zh-Hant")).toBe("zh-hant");
     expect(toBraveLanguage("zh-CN")).toBe("zh-hans");
     expect(toBraveLanguage("zh")).toBe("zh-hans");
     expect(toBraveLanguage("pt-BR")).toBe("pt-br");
+    expect(toBraveLanguage("pt-PT")).toBe("pt-pt");
+    expect(toBraveLanguage("pt")).toBeUndefined();
+    expect(toBraveLanguage("en-GB")).toBe("en-gb");
     expect(toBraveLanguage("en-US")).toBe("en");
-    expect(toBraveLanguage("ja")).toBe("ja");
+    expect(toBraveLanguage("ja")).toBe("jp");
+    expect(toBraveLanguage("ja-JP")).toBe("jp");
+    expect(toBraveLanguage("no")).toBe("nb");
     expect(toBraveLanguage("fil")).toBeUndefined();
+
+    expect(toBraveCountry("TW")).toBe("TW");
+    expect(toBraveCountry("gb")).toBe("GB");
+    expect(toBraveCountry("IS")).toBeUndefined();
+    expect(toBraveCountry("ZZ")).toBeUndefined();
+
+    let seenUrl: URL | undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        seenUrl = new URL(input);
+        return jsonResponse({ web: { results: [] } });
+      }),
+    );
+    await braveSearch(
+      {
+        query: "locale test",
+        count: 5,
+        freshness: "any",
+        country: "IS",
+        language: "pt",
+        apiKey: "fake-brave-key",
+      },
+      AbortSignal.timeout(5_000),
+    );
+    expect(seenUrl?.searchParams.get("country")).toBeNull();
+    expect(seenUrl?.searchParams.get("search_lang")).toBeNull();
   });
 
   it("redacts API key if echoed in response", async () => {

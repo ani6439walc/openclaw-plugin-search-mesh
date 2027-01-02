@@ -1,0 +1,197 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  buildAnswerFootnote,
+  synthesizeAnswer,
+} from "../src/answer-synthesis.js";
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe("buildAnswerFootnote", () => {
+  it("formats decision confidence, utility synth, filtered source ratio, date range, took, cached, and ignored", () => {
+    const note = buildAnswerFootnote({
+      mode: "academic",
+      modeDecision: {
+        mode: "academic",
+        source: "decision",
+        confidence: 0.92,
+        latency_ms: 120,
+      },
+      engine: "firecrawl",
+      synth: "utility",
+      trace: [{ engine: "firecrawl", status: "ok" }],
+      keptCount: 5,
+      rawCount: 8,
+      dates: { min: "2026-08-12", max: "2027-01-01" },
+      tookMs: 2480,
+      cached: true,
+      ignoredParams: ["ui_lang"],
+    });
+    expect(note).toBe(
+      "[mode=academic(0.92) | engine=firecrawl | synth=utility | trace=firecrawl:ok | sources=5/8 | dates=2026-08-12..2027-01-01 | took=2480ms | cached=true | ignored=ui_lang]",
+    );
+  });
+
+  it("formats fallback reason, explicit mode, single date, and omits optional fields when absent", () => {
+    const fallbackNote = buildAnswerFootnote({
+      mode: "general",
+      modeDecision: {
+        mode: "general",
+        source: "fallback",
+        latency_ms: 1800,
+        fallback_reason: "timeout",
+      },
+      engine: "gemini",
+      synth: "native",
+      trace: [{ engine: "gemini", status: "ok" }],
+      keptCount: 3,
+      rawCount: 3,
+      tookMs: 120,
+      ignoredParams: [],
+    });
+    expect(fallbackNote).toBe(
+      "[mode=general(fallback:timeout) | engine=gemini | synth=native | trace=gemini:ok | sources=3 | took=120ms]",
+    );
+
+    const explicitNote = buildAnswerFootnote({
+      mode: "tech",
+      modeDecision: { mode: "tech", source: "explicit", latency_ms: 0 },
+      engine: "brave",
+      synth: "utility",
+      trace: [
+        { engine: "gemini", status: "skipped:no_key" },
+        { engine: "brave", status: "ok" },
+      ],
+      keptCount: 2,
+      rawCount: 2,
+      dates: { min: "2026-12-01", max: "2026-12-01" },
+      tookMs: 450,
+      ignoredParams: [],
+    });
+    expect(explicitNote).toBe(
+      "[mode=tech(explicit) | engine=brave | synth=utility | trace=gemini:skipped:no_key,brave:ok | sources=2 | dates=2026-12-01 | took=450ms]",
+    );
+  });
+});
+
+describe("synthesizeAnswer", () => {
+  it("calls llm.complete with useUtilityModel: true and preserves academic and image metadata", async () => {
+    const complete = vi.fn(async (params: any) => {
+      expect(params.useUtilityModel).toBe(true);
+      expect(params.purpose).toBe("search-mesh.answer-synthesis");
+      expect(params.agentId).toBe("main");
+      expect(params.messages[0].content).toContain("10.1234/test");
+      expect(params.messages[0].content).toContain(
+        "https://arxiv.org/pdf/2601.00001",
+      );
+      return { text: "Grounded synthesis [1]." };
+    });
+
+    const academic = await synthesizeAnswer({
+      query: "scaling laws",
+      mode: "academic",
+      agentId: "main",
+      results: [
+        {
+          title: "Scaling Paper",
+          url: "https://arxiv.org/abs/2601.00001",
+          snippet: "Key findings.",
+          authors: ["Alice", "Bob"],
+          venue: "NeurIPS",
+          doi: "10.1234/test",
+          pdf_url: "https://arxiv.org/pdf/2601.00001",
+        },
+      ],
+      llm: { complete: complete as any },
+    });
+    expect(academic).toBe("Grounded synthesis [1].");
+
+    const imageComplete = vi.fn(async (params: any) => {
+      expect(params.systemPrompt).toContain("img_src");
+      expect(params.messages[0].content).toContain(
+        "https://cdn.example.com/pic.jpg",
+      );
+      expect(params.messages[0].content).toContain("1920 x 1080");
+      return {
+        text: "Found sunset image [1]: https://cdn.example.com/pic.jpg (1920 x 1080).",
+      };
+    });
+    const imageOut = await synthesizeAnswer({
+      query: "sunset photo",
+      mode: "images",
+      results: [
+        {
+          title: "Sunset",
+          url: "https://cdn.example.com/pic.jpg",
+          snippet: "Unsplash",
+          img_src: "https://cdn.example.com/pic.jpg",
+          resolution: "1920 x 1080",
+        },
+      ],
+      llm: { complete: imageComplete as any },
+    });
+    expect(imageOut).toContain("https://cdn.example.com/pic.jpg");
+  });
+
+  it("degrades safely to undefined on error, empty output, stopReason error, or timeout", async () => {
+    expect(
+      await synthesizeAnswer({
+        query: "q",
+        mode: "general",
+        results: [{ title: "T", url: "https://example.com", snippet: "S" }],
+        llm: {
+          complete: vi.fn(async () => {
+            throw new Error("llm down");
+          }) as any,
+        },
+      }),
+    ).toBeUndefined();
+
+    expect(
+      await synthesizeAnswer({
+        query: "q",
+        mode: "general",
+        results: [{ title: "T", url: "https://example.com", snippet: "S" }],
+        llm: {
+          complete: vi.fn(async () => ({ text: "   " })) as any,
+        },
+      }),
+    ).toBeUndefined();
+
+    expect(
+      await synthesizeAnswer({
+        query: "q",
+        mode: "general",
+        results: [{ title: "T", url: "https://example.com", snippet: "S" }],
+        llm: {
+          complete: vi.fn(async () => ({
+            text: "partial",
+            stopReason: "error",
+          })) as any,
+        },
+      }),
+    ).toBeUndefined();
+
+    vi.useFakeTimers();
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      const controller = new AbortController();
+      setTimeout(
+        () =>
+          controller.abort(new DOMException("synth timeout", "TimeoutError")),
+        ms,
+      );
+      return controller.signal;
+    });
+    const slow = synthesizeAnswer({
+      query: "q",
+      mode: "general",
+      results: [{ title: "T", url: "https://example.com", snippet: "S" }],
+      timeoutMs: 200,
+      llm: { complete: vi.fn(() => new Promise(() => {})) as any },
+    });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(await slow).toBeUndefined();
+  });
+});

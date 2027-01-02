@@ -24,6 +24,7 @@ export type ToolContextEntry = {
   agentId?: string;
   recentTurns: RecentTurn[];
   createdAt: number;
+  startedAt: number;
 };
 
 export type ModeDecisionTrace = {
@@ -35,17 +36,26 @@ export type ModeDecisionTrace = {
 };
 
 export const DEFAULT_DECISION_TIMEOUT_MS = 1_800;
+export const HISTORY_READ_TIMEOUT_MS = 500;
 export const MODE_CONFIDENCE_THRESHOLD = 0.55;
 const MAX_TURNS = 5;
 const MAX_TURN_CHARS = 300;
+const MAX_QUERY_CHARS = 500;
 const MAX_BRIDGE_ENTRIES = 256;
 const BRIDGE_TTL_MS = 60_000;
 const QUESTION_KEY = "search_mode";
 
 const SENSITIVE_PATTERNS: readonly RegExp[] = [
-  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/gi,
-  /\b(?:sk|pk|fc|ghp|gho|ghu|ghs|ghr|xoxb|xoxp|xoxa|AIza|BSA)[A-Za-z0-9_-]{12,}\b/g,
-  /\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?key|password|passwd|authorization)\s*[:=]\s*["']?[^\s"',;]{6,}["']?/gi,
+  // Authorization headers / scheme tokens
+  /\b(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{6,}\b/gi,
+  // URL-embedded credentials (https://user:pass@host)
+  /(https?:\/\/)([^/\s:@]+:[^/\s@]+)@/gi,
+  // Well-known vendor key prefixes
+  /\b(?:sk|pk|fc|ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|AIza|BSA|AKIA)[A-Za-z0-9_-]{10,}\b/g,
+  // JSON-quoted credential fields ("api_key": "...", "token": "...", "password": "...", etc.)
+  /("(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret(?:[_-]?key)?|password|passwd|token|authorization|x-subscription-token|x-goog-api-key)"\s*:\s*")([^"\r\n]{4,})(")/gi,
+  // Single-quoted or unquoted key=value / key: value credential fields
+  /\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret(?:[_-]?key)?|password|passwd|token|authorization|x-subscription-token|x-goog-api-key)\s*[:=]\s*)(?:'[^'\r\n]{4,}'|"[^"\r\n]{4,}"|[^\s"',;}{]{6,})/gi,
 ];
 
 const MODE_QUESTIONS = {
@@ -68,12 +78,13 @@ const MODE_QUESTIONS = {
   },
 } satisfies DecisionBatch["questions"];
 
-function scrubSensitive(value: string): string {
-  let out = value;
-  for (const pattern of SENSITIVE_PATTERNS) {
-    out = out.replace(pattern, "[redacted]");
-  }
-  return out;
+export function scrubSensitive(value: string): string {
+  return value
+    .replace(SENSITIVE_PATTERNS[0], "[redacted]")
+    .replace(SENSITIVE_PATTERNS[1], "$1[redacted]@")
+    .replace(SENSITIVE_PATTERNS[2], "[redacted]")
+    .replace(SENSITIVE_PATTERNS[3], "$1[redacted]$3")
+    .replace(SENSITIVE_PATTERNS[4], "$1[redacted]");
 }
 
 function extractMessageText(content: unknown): string {
@@ -109,6 +120,7 @@ export function extractRecentTurns(
     if (role !== "user" && role !== "assistant") continue;
     const plain = extractMessageText(msg.content ?? msg.text);
     if (!plain) continue;
+    // Always scrub before truncating so credentials near the boundary are redacted.
     const cleaned = scrubSensitive(plain).slice(0, MAX_TURN_CHARS).trim();
     if (!cleaned) continue;
     turns.push({ role, text: cleaned });
@@ -138,7 +150,11 @@ export function createContextBridge(options?: {
     return removed;
   }
 
-  function put(entry: Omit<ToolContextEntry, "createdAt">): string {
+  function put(
+    entry: Omit<ToolContextEntry, "createdAt" | "startedAt"> & {
+      startedAt?: number;
+    },
+  ): string {
     sweep();
     while (store.size >= maxEntries) {
       const oldest = store.keys().next().value;
@@ -146,7 +162,12 @@ export function createContextBridge(options?: {
       store.delete(oldest);
     }
     const token = randomBytes(16).toString("hex");
-    store.set(token, { ...entry, createdAt: now() });
+    const ts = now();
+    store.set(token, {
+      ...entry,
+      createdAt: ts,
+      startedAt: entry.startedAt ?? ts,
+    });
     return token;
   }
 
@@ -233,8 +254,12 @@ export async function resolveSearchMode(options: {
   );
   const decisionSignal = deadline(timeoutMs, options.signal);
 
+  // Redact query before truncation so secrets never leave for the Decision classifier.
+  const sanitizedQuery = scrubSensitive(options.query)
+    .slice(0, MAX_QUERY_CHARS)
+    .trim();
   const state: Record<string, unknown> = {
-    query: options.query.slice(0, 500),
+    query: sanitizedQuery,
   };
   if (options.filters && Object.keys(options.filters).length > 0) {
     state.filters = options.filters;

@@ -112,7 +112,7 @@ describe("search routing", () => {
         expect(body.sources).toEqual(["papers"]);
         expect(body.scrapeOptions).toBeUndefined();
         expect(body.tbs).toBeUndefined();
-        expect(body.date).toEqual({ from: "2026-01-01" });
+        expect(body.date).toEqual({ from: "2026-01-01", to: "2026-06-30" });
         return jsonResponse({
           success: true,
           data: {
@@ -152,7 +152,12 @@ describe("search routing", () => {
     );
 
     const out = await createSearch()(
-      { query: "scaling", mode: "academic", date_after: "2026-01-01" },
+      {
+        query: "scaling",
+        mode: "academic",
+        date_after: "2026-01-01",
+        date_before: "2026-06-30",
+      },
       config,
     );
     expect(out.engine_used).toBe("firecrawl");
@@ -184,6 +189,128 @@ describe("search routing", () => {
         snippet: "Med abstract.",
       },
     ]);
+  });
+
+  it("sends upper-only date.to for Firecrawl papers when only date_before is provided", async () => {
+    let seenDate: unknown;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_raw: string | URL, init?: RequestInit) => {
+        seenDate = requestBody(init).date;
+        return jsonResponse({
+          success: true,
+          data: {
+            papers: [
+              {
+                primaryId: "arxiv:2501.00001",
+                title: "Earlier Paper",
+                abstract: "Abstract",
+                createdDate: "2025-01-10",
+              },
+            ],
+          },
+        });
+      }),
+    );
+    const out = await createSearch()(
+      { query: "earlier", mode: "academic", date_before: "2025-12-31" },
+      config,
+    );
+    expect(out.engine_used).toBe("firecrawl");
+    expect(seenDate).toEqual({ to: "2025-12-31" });
+  });
+
+  it("aborts immediately during pending credential lookup and records timeout (not skipped:no_key) without dispatching further engines", async () => {
+    fakeDeadlines();
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    // 1. Caller cancellation at 5ms while key lookup takes 80ms
+    const caller = new AbortController();
+    const slowKeyConfig: Settings = {
+      ...config,
+      key: () =>
+        new Promise((resolve) => setTimeout(() => resolve("late-key"), 80)),
+    };
+    const cancelledPromise = createSearch()(
+      { query: "cancel-during-key" },
+      slowKeyConfig,
+      caller.signal,
+      { budgetMs: 20 },
+    );
+    const settled = vi.fn();
+    cancelledPromise.catch(settled);
+    await vi.advanceTimersByTimeAsync(5);
+    caller.abort(new Error("aborted at 5ms"));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toHaveBeenCalledTimes(1);
+    expect(settled.mock.calls[0][0]).toBeInstanceOf(Error);
+    expect((settled.mock.calls[0][0] as Error).message).toBe("aborted at 5ms");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 2. Budget expiry at 20ms while key lookup takes 80ms -> timeout, no further engines
+    const expiredPromise = createSearch()(
+      { query: "expire-during-key" },
+      slowKeyConfig,
+      undefined,
+      { budgetMs: 20 },
+    );
+    await vi.advanceTimersByTimeAsync(20);
+    const expiredOut = await expiredPromise;
+    expect(expiredOut.engine_used).toBeNull();
+    expect(expiredOut.fallback_trace).toEqual([
+      { engine: "gemini", status: "timeout" },
+    ]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("reports unsupported Brave locales and AnySearch time filters in ignored_params", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (raw: string | URL) => {
+        const url = new URL(raw);
+        if (url.hostname.includes("googleapis")) return jsonResponse({}, 429);
+        if (url.hostname === "api.search.brave.com") {
+          expect(url.searchParams.get("country")).toBeNull();
+          expect(url.searchParams.get("search_lang")).toBeNull();
+          return jsonResponse({
+            web: {
+              results: [
+                {
+                  url: sample.url,
+                  title: sample.title,
+                  description: sample.snippet,
+                },
+              ],
+            },
+          });
+        }
+        return jsonResponse({}, 429);
+      }),
+    );
+    const braveOut = await createSearch()(
+      { query: "brave-ignored", country: "IS", language: "pt" },
+      config,
+    );
+    expect(braveOut.engine_used).toBe("brave");
+    expect(braveOut.ignored_params).toEqual(["country", "language"]);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (raw: string | URL) => {
+        const url = new URL(raw);
+        if (url.hostname === "api.anysearch.com") {
+          return jsonResponse({ code: 0, data: { results: [sample] } });
+        }
+        return jsonResponse({}, 429);
+      }),
+    );
+    const anyOut = await createSearch()(
+      { query: "any-freshness", freshness: "week" },
+      config,
+    );
+    expect(anyOut.engine_used).toBe("anysearch");
+    expect(anyOut.ignored_params).toEqual(["freshness"]);
   });
 
   it("supports Firecrawl images fallback without sending tbs or scrapeOptions", async () => {
