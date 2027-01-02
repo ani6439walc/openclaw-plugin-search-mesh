@@ -364,19 +364,14 @@ it("returns OpenClaw answer shape ({ content, citations }) without results when 
   );
 });
 
-it("bridges recent 5 turns via before_tool_call opaque _smCtxId into Decision API, strips _smCtxId, and cleans up in after_tool_call", async () => {
-  const getSessionMessages = vi.fn(async () => ({
-    messages: [
-      { role: "user", content: "I am debugging a TypeScript compiler issue" },
-      { role: "assistant", content: "Let me check the TS 7 docs" },
-    ],
-  }));
-  const evaluate = vi.fn(async (batch: any, opts: any) => {
-    expect(batch.state.recentTurns).toEqual([
-      { role: "user", text: "I am debugging a TypeScript compiler issue" },
-      { role: "assistant", text: "Let me check the TS 7 docs" },
-    ]);
-    expect(opts.agentId).toBe("main");
+it("classifies omitted mode via Decision API using redacted query and validated filters without registering hooks or reading transcripts", async () => {
+  const getSessionMessages = vi.fn();
+  const evaluate = vi.fn(async (batch: any) => {
+    expect("recentTurns" in batch.state).toBe(false);
+    expect(batch.state).toEqual({
+      query: "TS7 isolatedDeclarations",
+      filters: { language: "en" },
+    });
     return {
       status: "ok",
       result: {
@@ -394,35 +389,14 @@ it("bridges recent 5 turns via before_tool_call opaque _smCtxId into Decision AP
     };
   });
 
-  const { hooks, search, debug } = registerProviders({
+  const { api, hooks, search, debug } = registerProviders({
     decisions: { evaluate },
     getSessionMessages,
   });
 
-  expect(hooks.get("before_tool_call")?.opts).toEqual({
-    matcher: ["web_search"],
-  });
-  expect(hooks.get("after_tool_call")?.opts).toEqual({
-    matcher: ["web_search"],
-  });
-
-  const hookParams = { query: "TS7 isolatedDeclarations" };
-  const hookResult = await hooks.get("before_tool_call")!.handler(
-    { toolName: "web_search", params: hookParams, toolCallId: "tc-1" },
-    {
-      sessionKey: "agent:main:test",
-      agentId: "main",
-      toolName: "web_search",
-      toolCallId: "tc-1",
-    },
-  );
-  expect(getSessionMessages).toHaveBeenCalledWith({
-    sessionKey: "agent:main:test",
-    limit: 15,
-  });
-  // Hook must never mutate event.params or inject any host-visible bridge key
-  expect(hookResult).toBeUndefined();
-  expect(Object.keys(hookParams)).toEqual(["query"]);
+  // No before_tool_call / after_tool_call hooks registered
+  expect(api.on).not.toHaveBeenCalled();
+  expect(hooks.size).toBe(0);
 
   vi.stubGlobal(
     "fetch",
@@ -446,7 +420,11 @@ it("bridges recent 5 turns via before_tool_call opaque _smCtxId into Decision AP
     }),
   );
 
-  const out = await search.execute(hookParams);
+  const out = await search.execute({
+    query: "TS7 isolatedDeclarations",
+    language: "en",
+  });
+  expect(getSessionMessages).not.toHaveBeenCalled();
   expect(out.mode_used).toBe("tech");
   expect(out.mode_decision).toMatchObject({
     mode: "tech",
@@ -457,64 +435,6 @@ it("bridges recent 5 turns via before_tool_call opaque _smCtxId into Decision AP
   expect(debug).toHaveBeenCalledWith(
     expect.stringContaining("mode=tech mode_source=decision"),
   );
-
-  // after_tool_call cleanup is safe even after dequeue
-  hooks
-    .get("after_tool_call")!
-    .handler(
-      { toolName: "web_search", params: hookParams, toolCallId: "tc-1" },
-      { toolName: "web_search", toolCallId: "tc-1" },
-    );
-});
-
-it("does not enqueue context or fetch history when another web_search provider is active", async () => {
-  for (const searchProvider of [null, "brave"] as const) {
-    const getSessionMessages = vi.fn();
-    const { hooks } = registerProviders({
-      searchProvider,
-      getSessionMessages,
-    });
-    const params = { query: "native claude search" };
-    const result = await hooks.get("before_tool_call")!.handler(
-      { toolName: "web_search", params },
-      {
-        sessionKey: "agent:main:test",
-        agentId: "main",
-        toolName: "web_search",
-      },
-    );
-    expect(result).toBeUndefined();
-    expect(Object.keys(params)).toEqual(["query"]);
-    expect(getSessionMessages).not.toHaveBeenCalled();
-  }
-});
-
-it("bounds stalled getSessionMessages reads under HISTORY_READ_TIMEOUT_MS and fails open", async () => {
-  vi.useFakeTimers();
-  vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
-    const controller = new AbortController();
-    setTimeout(
-      () =>
-        controller.abort(new DOMException("history timeout", "TimeoutError")),
-      ms,
-    );
-    return controller.signal;
-  });
-  const getSessionMessages = vi.fn(() => new Promise(() => {}));
-  const { hooks } = registerProviders({ getSessionMessages });
-  const pending = hooks.get("before_tool_call")!.handler(
-    { toolName: "web_search", params: { query: "stalled history" } },
-    {
-      sessionKey: "agent:main:test",
-      agentId: "main",
-      toolName: "web_search",
-    },
-  );
-  await vi.advanceTimersByTimeAsync(500);
-  const res = await pending;
-  expect(res).toBeUndefined();
-  vi.useRealTimers();
-  vi.restoreAllMocks();
 });
 
 it("synthesizes non-Gemini results into kind: answer via utility model and preserves metadata + ignored notices on fallback results", async () => {
@@ -747,7 +667,7 @@ it("falls back to results shape when Gemini fails", async () => {
     results: [
       {
         ...sample,
-        snippet: `${sample.snippet} | [ignored=country,ui_lang]`,
+        snippet: `[ignored=country,ui_lang] | ${sample.snippet}`,
       },
     ],
   });

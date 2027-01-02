@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import type {
   DecisionBatch,
   DecisionRuntimeV1,
@@ -7,25 +6,9 @@ import {
   abortable,
   choice,
   deadline,
-  record,
-  rows,
   searchModes,
-  text,
   type SearchMode,
 } from "./shared.js";
-
-export type RecentTurn = {
-  role: "user" | "assistant";
-  text: string;
-};
-
-export type ToolContextEntry = {
-  sessionKey?: string;
-  agentId?: string;
-  recentTurns: RecentTurn[];
-  createdAt: number;
-  startedAt: number;
-};
 
 export type ModeDecisionTrace = {
   mode: SearchMode;
@@ -37,13 +20,8 @@ export type ModeDecisionTrace = {
 
 export const DEFAULT_DECISION_TIMEOUT_MS = 1_800;
 export const MIN_DECISION_TIMEOUT_MS = 100;
-export const HISTORY_READ_TIMEOUT_MS = 500;
 export const MODE_CONFIDENCE_THRESHOLD = 0.55;
-const MAX_TURNS = 5;
-const MAX_TURN_CHARS = 300;
 const MAX_QUERY_CHARS = 500;
-const MAX_BRIDGE_ENTRIES = 256;
-const BRIDGE_TTL_MS = 15_000;
 const QUESTION_KEY = "search_mode";
 
 const CREDENTIAL_FIELD_NAMES =
@@ -57,12 +35,14 @@ const JWT_RE =
   /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 const VENDOR_KEY_RE =
   /\b(?:sk|pk|fc|ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|AIza|BSA|AKIA)[A-Za-z0-9_-]{10,}\b/g;
+// Escape-aware double-quoted JSON credential values (handles \" and \\ inside values).
 const JSON_QUOTED_CRED_RE = new RegExp(
-  `("${CREDENTIAL_FIELD_NAMES}"\\s*:\\s*")([^"\\r\\n]{2,})(")`,
+  `("${CREDENTIAL_FIELD_NAMES}"\\s*:\\s*")((?:[^"\\\\\\r\\n]|\\\\.)+)(")`,
   "gi",
 );
+// Escape-aware single/double-quoted or unquoted key=value / key: value credential fields.
 const KV_CRED_RE = new RegExp(
-  `\\b(${CREDENTIAL_FIELD_NAMES}\\s*[:=]\\s*)(?:'[^'\\r\\n]{2,}'|"[^"\\r\\n]{2,}"|[^\\s"',;}{\\]]{4,})`,
+  `\\b(${CREDENTIAL_FIELD_NAMES}\\s*[:=]\\s*)(?:'(?:[^'\\\\\\r\\n]|\\\\.)+'|"(?:[^"\\\\\\r\\n]|\\\\.)+"|[^\\s"',;}{\\]]{4,})`,
   "gi",
 );
 
@@ -70,7 +50,7 @@ const MODE_QUESTIONS = {
   [QUESTION_KEY]: {
     type: "choice",
     instructions:
-      "Choose the single best web search mode for the query using the query, active search filters, and recent conversation turns.",
+      "Choose the single best web search mode for the query using the query and active search filters.",
     criteria: {
       general:
         "Broad everyday web questions, general knowledge, products, travel, definitions, or mixed queries that do not clearly fit a specialized vertical.",
@@ -96,162 +76,6 @@ export function scrubSensitive(value: string): string {
     .replace(JSON_QUOTED_CRED_RE, "$1[redacted]$3")
     .replace(KV_CRED_RE, "$1[redacted]");
 }
-
-function extractMessageText(content: unknown): string {
-  if (typeof content === "string") return content.trim();
-  if (!Array.isArray(content)) return "";
-  const parts: string[] = [];
-  for (const block of content) {
-    if (typeof block === "string") {
-      const trimmed = block.trim();
-      if (trimmed) parts.push(trimmed);
-      continue;
-    }
-    const item = record(block);
-    const type = text(item.type);
-    // Only keep plain text blocks; skip tool calls, tool results, thinking, and media.
-    if (type === "text" || (!type && typeof item.text === "string")) {
-      const value = text(item.text);
-      if (value) parts.push(value);
-    }
-  }
-  return parts.join(" ").replace(/\s+/g, " ").trim();
-}
-
-export function extractRecentTurns(
-  messages: unknown,
-  maxTurns = MAX_TURNS,
-): RecentTurn[] {
-  const list = rows(messages);
-  const turns: RecentTurn[] = [];
-  for (const raw of list) {
-    const msg = record(raw);
-    const role = text(msg.role);
-    if (role !== "user" && role !== "assistant") continue;
-    const plain = extractMessageText(msg.content ?? msg.text);
-    if (!plain) continue;
-    // Always scrub before truncating so credentials near the boundary are redacted.
-    const cleaned = scrubSensitive(plain).slice(0, MAX_TURN_CHARS).trim();
-    if (!cleaned) continue;
-    turns.push({ role, text: cleaned });
-  }
-  return turns.slice(-maxTurns);
-}
-
-export function fingerprintSearchArgs(args: Record<string, unknown>): string {
-  const normalized = {
-    query: text(args.query),
-    count: args.count ?? null,
-    freshness: args.freshness ?? null,
-    country: args.country ?? null,
-    language: args.language ?? null,
-    search_lang: args.search_lang ?? null,
-    date_after: args.date_after ?? null,
-    date_before: args.date_before ?? null,
-    domain_filter: Array.isArray(args.domain_filter)
-      ? args.domain_filter
-      : null,
-  };
-  return createHash("sha256")
-    .update(JSON.stringify(normalized))
-    .digest("hex")
-    .slice(0, 24);
-}
-
-type StoredBridgeItem = {
-  id: number;
-  fingerprint: string;
-  toolCallId?: string;
-  entry: ToolContextEntry;
-};
-
-export function createContextBridge(options?: {
-  maxEntries?: number;
-  ttlMs?: number;
-  now?: () => number;
-}) {
-  const maxEntries = options?.maxEntries ?? MAX_BRIDGE_ENTRIES;
-  const ttlMs = options?.ttlMs ?? BRIDGE_TTL_MS;
-  const now = options?.now ?? (() => Date.now());
-  let nextId = 1;
-  const items: StoredBridgeItem[] = [];
-
-  function sweep(): number {
-    const cutoff = now() - ttlMs;
-    let removed = 0;
-    for (let i = items.length - 1; i >= 0; i--) {
-      if (items[i].entry.createdAt <= cutoff) {
-        items.splice(i, 1);
-        removed++;
-      }
-    }
-    return removed;
-  }
-
-  function enqueue(
-    fingerprint: string,
-    entry: Omit<ToolContextEntry, "createdAt" | "startedAt"> & {
-      startedAt?: number;
-    },
-    toolCallId?: string,
-  ): number {
-    sweep();
-    while (items.length >= maxEntries) {
-      items.shift();
-    }
-    const ts = now();
-    const id = nextId++;
-    items.push({
-      id,
-      fingerprint,
-      toolCallId,
-      entry: {
-        ...entry,
-        createdAt: ts,
-        startedAt: entry.startedAt ?? ts,
-      },
-    });
-    return id;
-  }
-
-  function dequeue(fingerprint: string): ToolContextEntry | undefined {
-    sweep();
-    const idx = items.findIndex((item) => item.fingerprint === fingerprint);
-    if (idx === -1) return undefined;
-    const [found] = items.splice(idx, 1);
-    if (found.entry.createdAt <= now() - ttlMs) return undefined;
-    return found.entry;
-  }
-
-  function cancel(toolCallId?: string, fingerprint?: string): boolean {
-    sweep();
-    if (toolCallId) {
-      const idx = items.findIndex((item) => item.toolCallId === toolCallId);
-      if (idx !== -1) {
-        items.splice(idx, 1);
-        return true;
-      }
-      return false;
-    }
-    if (fingerprint) {
-      const idx = items.findIndex((item) => item.fingerprint === fingerprint);
-      if (idx !== -1) {
-        items.splice(idx, 1);
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function size(): number {
-    sweep();
-    return items.length;
-  }
-
-  return { enqueue, dequeue, cancel, sweep, size };
-}
-
-export type ContextBridge = ReturnType<typeof createContextBridge>;
 
 function extractConfidence(answer: {
   choice: string;
@@ -282,7 +106,6 @@ export async function resolveSearchMode(options: {
   explicitMode: unknown;
   query: string;
   filters?: Record<string, unknown>;
-  context?: ToolContextEntry;
   decisions?: Pick<DecisionRuntimeV1, "evaluate">;
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -316,7 +139,7 @@ export async function resolveSearchMode(options: {
   const timeoutMs = Math.min(2_000, requestedTimeout);
   const decisionSignal = deadline(timeoutMs, options.signal);
 
-  // Redact query before truncation so secrets never leave for the Decision classifier.
+  // Redact query before truncation so secrets do not reach the Decision classifier.
   const sanitizedQuery = scrubSensitive(options.query)
     .slice(0, MAX_QUERY_CHARS)
     .trim();
@@ -325,9 +148,6 @@ export async function resolveSearchMode(options: {
   };
   if (options.filters && Object.keys(options.filters).length > 0) {
     state.filters = options.filters;
-  }
-  if (options.context?.recentTurns.length) {
-    state.recentTurns = options.context.recentTurns;
   }
 
   try {
@@ -338,9 +158,6 @@ export async function resolveSearchMode(options: {
           questions: MODE_QUESTIONS,
         },
         {
-          ...(options.context?.agentId
-            ? { agentId: options.context.agentId }
-            : {}),
           purpose: "search-mesh.mode_routing",
           rubricVersion: "1",
           timeoutMs,

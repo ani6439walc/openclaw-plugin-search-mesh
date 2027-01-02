@@ -26,7 +26,7 @@ export type SynthesizableResult = {
 
 type LlmRuntime = Pick<OpenClawPluginApi["runtime"]["llm"], "complete">;
 
-const COMPLETE_STOP_REASONS = new Set([undefined, "stop", "end_turn"]);
+const COMPLETE_STOP_REASONS = new Set(["stop", "end_turn"]);
 
 export function formatTrace(trace: Trace): string {
   return trace.map((step) => `${step.engine}:${step.status}`).join(",");
@@ -90,12 +90,12 @@ export function hasValidCitations(
   resultCount: number,
 ): boolean {
   if (resultCount <= 0) return false;
-  const matches = [...synthesized.matchAll(/\[(\d{1,3})\]/g)];
+  const matches = [...synthesized.matchAll(/\[(\d+)\]/g)];
   if (matches.length === 0) return false;
   let hasInRange = false;
   for (const match of matches) {
     const idx = Number(match[1]);
-    if (!Number.isInteger(idx) || idx < 1 || idx > resultCount) {
+    if (!Number.isSafeInteger(idx) || idx < 1 || idx > resultCount) {
       return false;
     }
     hasInRange = true;
@@ -122,10 +122,13 @@ export function formatStructuredMetadataSuffix(
         lines.push(`[${i + 1}] ${r.title} — ${meta.join(" | ")}`);
       }
     } else if (mode === "images") {
-      const img = r.img_src || r.url;
-      const meta: string[] = [`Image: ${img}`];
+      const meta: string[] = r.img_src
+        ? [`Image: ${r.img_src}`]
+        : [`Source: ${r.url}`];
       if (r.resolution) meta.push(`Resolution: ${r.resolution}`);
-      lines.push(`[${i + 1}] ${r.title || img} — ${meta.join(" | ")}`);
+      lines.push(
+        `[${i + 1}] ${r.title || r.img_src || r.url} — ${meta.join(" | ")}`,
+      );
     }
   }
   return lines.join("\n");
@@ -147,12 +150,17 @@ export function enrichResultSnippetForHost(
     if (row.img_src) extras.push(`Image: ${row.img_src}`);
     if (row.resolution) extras.push(`Resolution: ${row.resolution}`);
   }
-  const parts = [
-    row.snippet,
-    ...extras,
-    ...(ignoredNotice ? [ignoredNotice] : []),
-  ].filter(Boolean);
-  return parts.join(" | ").slice(0, 1_500);
+  // Place required notices and structured metadata BEFORE prose so long abstracts
+  // never truncate them out under snippet or host normalization caps.
+  const prefix = [...(ignoredNotice ? [ignoredNotice] : []), ...extras].join(
+    " | ",
+  );
+  const maxLen = 1_500;
+  if (!prefix) return row.snippet.slice(0, maxLen);
+  if (!row.snippet) return prefix.slice(0, maxLen);
+  const remaining = maxLen - prefix.length - 3;
+  if (remaining <= 0) return prefix.slice(0, maxLen);
+  return `${prefix} | ${row.snippet.slice(0, remaining)}`;
 }
 
 function buildSystemPrompt(mode: SearchMode): string {
@@ -244,8 +252,11 @@ export async function synthesizeAnswer(options: {
         signal: synthSignal,
       }),
     );
-    // Require a complete stop reason (reject length/max_tokens/error/aborted/tool_use).
-    if (!COMPLETE_STOP_REASONS.has(result?.stopReason)) {
+    // Require an explicit completed stop reason ("stop" or "end_turn").
+    if (
+      typeof result?.stopReason !== "string" ||
+      !COMPLETE_STOP_REASONS.has(result.stopReason)
+    ) {
       return undefined;
     }
     const synthesized = text(result?.text);

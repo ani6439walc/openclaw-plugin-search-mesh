@@ -4,7 +4,7 @@
   "description": "Fallback routing for web search and page extraction.",
   "categories": ["web"],
   "activation": {
-    "onStartup": true
+    "onStartup": false
   },
   "contracts": {
     "webSearchProviders": ["search-mesh"],

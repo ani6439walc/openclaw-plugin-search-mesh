@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildAnswerFootnote,
+  enrichResultSnippetForHost,
+  formatStructuredMetadataSuffix,
+  hasValidCitations,
   synthesizeAnswer,
 } from "../src/answer-synthesis.js";
 
@@ -140,7 +143,24 @@ describe("synthesizeAnswer", () => {
     expect(imageOut).toContain("Resolution: 1920 x 1080");
   });
 
-  it("rejects truncated stopReason (length), uncited drafts, and out-of-range citations", async () => {
+  it("rejects undefined/truncated stopReason, uncited drafts, and any out-of-range numeric citation regardless of digit length", async () => {
+    expect(hasValidCitations("See [1] and [1000].", 2)).toBe(false);
+    expect(hasValidCitations("See [0].", 2)).toBe(false);
+    expect(hasValidCitations("See [1] and [2].", 2)).toBe(true);
+
+    expect(
+      await synthesizeAnswer({
+        query: "q",
+        mode: "general",
+        results: [{ title: "T", url: "https://example.com", snippet: "S" }],
+        llm: {
+          complete: vi.fn(async () => ({
+            text: "Missing stopReason [1].",
+          })) as any,
+        },
+      }),
+    ).toBeUndefined();
+
     expect(
       await synthesizeAnswer({
         query: "q",
@@ -176,12 +196,46 @@ describe("synthesizeAnswer", () => {
         results: [{ title: "T", url: "https://example.com", snippet: "S" }],
         llm: {
           complete: vi.fn(async () => ({
-            text: "Out of range citation [2].",
+            text: "Valid [1] and huge out-of-range [12345].",
             stopReason: "stop",
           })) as any,
         },
       }),
     ).toBeUndefined();
+  });
+
+  it("labels page URL as Source: when img_src is absent and places metadata + ignored notice before long prose", () => {
+    const suffix = formatStructuredMetadataSuffix("images", [
+      {
+        title: "Gallery Page",
+        url: "https://example.com/gallery",
+        snippet: "",
+      },
+    ]);
+    expect(suffix).toBe(
+      "[1] Gallery Page — Source: https://example.com/gallery",
+    );
+    expect(suffix).not.toContain("Image:");
+
+    const longAbstract = "A".repeat(1_800);
+    const enriched = enrichResultSnippetForHost(
+      {
+        title: "Long Paper",
+        url: "https://arxiv.org/abs/2601.00001",
+        snippet: longAbstract,
+        authors: ["Alice"],
+        doi: "10.48550/arXiv.2601.00001",
+        pdf_url: "https://arxiv.org/pdf/2601.00001",
+      },
+      "academic",
+      "[ignored=ui_lang]",
+    );
+    expect(enriched.length).toBeLessThanOrEqual(1_500);
+    expect(
+      enriched.startsWith(
+        "[ignored=ui_lang] | Authors: Alice | DOI: 10.48550/arXiv.2601.00001 | PDF: https://arxiv.org/pdf/2601.00001 | ",
+      ),
+    ).toBe(true);
   });
 
   it("degrades safely to undefined on error, empty output, stopReason error, or timeout", async () => {
