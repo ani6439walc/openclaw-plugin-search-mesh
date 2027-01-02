@@ -22,3 +22,11 @@ The package name is `openclaw-plugin-search-mesh`. Keep the plugin ID `search-me
 Run `pnpm install --frozen-lockfile`, `pnpm run format:check`, `pnpm run typecheck`, `pnpm test --maxWorkers=1 --no-file-parallelism`, `pnpm run build`, and `pnpm pack --dry-run`. The CI matrix runs the install, format, typecheck, serial tests and build on Node 24 and 26. Use the README's isolated loader procedure after SDK or registration changes.
 
 Tests use fixtures, synthetic credentials and mocked HTTP. Preserve independent verification of the SDK's SSRF guard and pipeline routing. Never read production `.env`, send real keys in fixtures, log authorization values, or print upstream errors. Preserve guarded redirects and the public-address checks before vendor extraction. Keep `x_search` outside the plugin. Use an isolated OpenClaw state directory for validation and get authorization before deploying or restarting a Gateway.
+
+## Prompt cache invariants
+
+This plugin registers `web_search` and `web_fetch` providers only and does not inject session prompt context. Any future prompt or context injection must follow OpenClaw `2026.12.27` `docs/plugins/hooks/prompt-and-session.md` and `docs/reference/prompt-caching.md`:
+
+- **Static system prompt only**: `before_prompt_build` (`systemPrompt`, `prependSystemContext`, `appendSystemContext`) and Context Engine `assemble()` (`systemPromptAddition`) may hold only session-static rules. Per-turn dynamic context (memory recall, environment hints, live state, timestamps) must use `prependContext` or `appendContext`.
+- **Append-only history**: Context Engine / message-array handling must never mutate in place (e.g., overwriting with a fresh `Date.now()`) or delete previously sent messages (e.g., `dropMarked()`), except at rebuild boundaries (compaction, `/new`, `/reset`), to avoid non-compaction `historyRewrite` invalidating the prefix cache.
+- **Prefix-stability tests**: New or modified context-injecting behavior must include unit tests verifying prefix stability (no non-compaction `historyRewrite`).
