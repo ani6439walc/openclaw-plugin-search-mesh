@@ -134,33 +134,153 @@ export function formatStructuredMetadataSuffix(
   return lines.join("\n");
 }
 
+function maxSanitizedLength(value: string): number {
+  let delimiterCount = 0;
+  for (let i = 0; i < value.length; i++) {
+    const ch = value.charCodeAt(i);
+    if (ch === 60 || ch === 91 || ch === 93) delimiterCount++;
+  }
+  return value.length + delimiterCount * 22;
+}
+
+function fitToSanitizedBudget(value: string, budget: number): string {
+  if (budget <= 0) return "";
+  if (maxSanitizedLength(value) <= budget) return value;
+  let used = 0;
+  let end = 0;
+  for (; end < value.length; end++) {
+    const ch = value.charCodeAt(end);
+    const cost = ch === 60 || ch === 91 || ch === 93 ? 23 : 1;
+    if (used + cost > budget) break;
+    used += cost;
+  }
+  return value.slice(0, end).trimEnd();
+}
+
+function buildPriorityPrefixFields(
+  row: SynthesizableResult,
+  mode: SearchMode,
+  ignoredNotice?: string,
+): string[] {
+  const fields: string[] = [];
+  if (ignoredNotice) fields.push(ignoredNotice);
+  if (mode === "academic") {
+    if (row.doi) fields.push(`DOI: ${row.doi}`);
+    if (row.pdf_url) fields.push(`PDF: ${row.pdf_url}`);
+    if (row.authors?.length)
+      fields.push(`Authors: ${row.authors.slice(0, 5).join(", ")}`);
+    if (row.venue) fields.push(`Venue: ${row.venue}`);
+  } else if (mode === "images") {
+    if (row.img_src) fields.push(`Image: ${row.img_src}`);
+    if (row.resolution) fields.push(`Resolution: ${row.resolution}`);
+  }
+  return fields;
+}
+
+function joinCompleteFieldsWithinBudget(
+  fields: readonly string[],
+  budget: number,
+): string {
+  let acc = "";
+  for (const field of fields) {
+    const candidate = acc ? `${acc} | ${field}` : field;
+    if (maxSanitizedLength(candidate) <= budget) {
+      acc = candidate;
+    }
+  }
+  return acc;
+}
+
 export function enrichResultSnippetForHost(
   row: SynthesizableResult,
   mode: SearchMode,
   ignoredNotice?: string,
+  maxSanitizedBudget = 1_500,
 ): string {
-  const extras: string[] = [];
-  if (mode === "academic") {
-    if (row.authors?.length)
-      extras.push(`Authors: ${row.authors.slice(0, 5).join(", ")}`);
-    if (row.venue) extras.push(`Venue: ${row.venue}`);
-    if (row.doi) extras.push(`DOI: ${row.doi}`);
-    if (row.pdf_url) extras.push(`PDF: ${row.pdf_url}`);
-  } else if (mode === "images") {
-    if (row.img_src) extras.push(`Image: ${row.img_src}`);
-    if (row.resolution) extras.push(`Resolution: ${row.resolution}`);
-  }
-  // Place required notices and structured metadata BEFORE prose so long abstracts
-  // never truncate them out under snippet or host normalization caps.
-  const prefix = [...(ignoredNotice ? [ignoredNotice] : []), ...extras].join(
-    " | ",
+  const fields = buildPriorityPrefixFields(row, mode, ignoredNotice);
+  const prefix = joinCompleteFieldsWithinBudget(fields, maxSanitizedBudget);
+  if (!prefix) return fitToSanitizedBudget(row.snippet, maxSanitizedBudget);
+  if (!row.snippet) return prefix;
+  const remaining = maxSanitizedBudget - maxSanitizedLength(prefix) - 3;
+  if (remaining <= 0) return prefix;
+  const fittedProse = fitToSanitizedBudget(row.snippet, remaining);
+  return fittedProse ? `${prefix} | ${fittedProse}` : prefix;
+}
+
+export function budgetFallbackResultsForHost<T extends SynthesizableResult>(
+  rows: readonly T[],
+  mode: SearchMode,
+  ignoredNotice?: string,
+  hostBudget = 20_000,
+): Array<T & { published?: string }> {
+  const capped = rows.slice(0, 10);
+  if (capped.length === 0) return [];
+
+  // Only trim row count / titles when there are required notices or structured
+  // metadata fields that must survive host-wide 20,000-char normalization.
+  const hasAnyRequired = capped.some(
+    (r, idx) =>
+      buildPriorityPrefixFields(r, mode, idx === 0 ? ignoredNotice : undefined)
+        .length > 0,
   );
-  const maxLen = 1_500;
-  if (!prefix) return row.snippet.slice(0, maxLen);
-  if (!row.snippet) return prefix.slice(0, maxLen);
-  const remaining = maxLen - prefix.length - 3;
-  if (remaining <= 0) return prefix.slice(0, maxLen);
-  return `${prefix} | ${row.snippet.slice(0, remaining)}`;
+  if (!hasAnyRequired) {
+    return capped.map((row) => ({
+      ...row,
+      published: row.published_at,
+    }));
+  }
+
+  const minTitleAllowance = 48;
+  let keepCount = capped.length;
+  while (keepCount > 1) {
+    const slice = capped.slice(0, keepCount);
+    const urlChars = slice.reduce((sum, r) => sum + r.url.length, 0);
+    const perRow = Math.floor((hostBudget - urlChars) / keepCount);
+    const fitsAll = slice.every((r, idx) => {
+      const fields = buildPriorityPrefixFields(
+        r,
+        mode,
+        idx === 0 ? ignoredNotice : undefined,
+      );
+      const required = fields.length
+        ? maxSanitizedLength(fields.join(" | "))
+        : 0;
+      return perRow >= required + minTitleAllowance;
+    });
+    if (fitsAll) break;
+    keepCount--;
+  }
+
+  const chosen = capped.slice(0, keepCount);
+  const urlChars = chosen.reduce((sum, r) => sum + r.url.length, 0);
+  const perRowBudget = Math.max(
+    64,
+    Math.floor((hostBudget - urlChars) / chosen.length),
+  );
+
+  return chosen.map((row, index) => {
+    const notice = index === 0 ? ignoredNotice : undefined;
+    const fields = buildPriorityPrefixFields(row, mode, notice);
+    const requiredChars = fields.length
+      ? maxSanitizedLength(fields.join(" | "))
+      : 0;
+    const titleCap = Math.max(
+      24,
+      Math.min(200, perRowBudget - requiredChars - 8),
+    );
+    const title =
+      fitToSanitizedBudget(row.title, titleCap) || row.title.slice(0, 24);
+    const snippetBudget = Math.min(
+      1_500,
+      Math.max(0, perRowBudget - maxSanitizedLength(title)),
+    );
+    return {
+      ...row,
+      title,
+      snippet: enrichResultSnippetForHost(row, mode, notice, snippetBudget),
+      published: row.published_at,
+    };
+  });
 }
 
 function buildSystemPrompt(mode: SearchMode): string {

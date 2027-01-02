@@ -26,6 +26,10 @@ const QUESTION_KEY = "search_mode";
 
 const CREDENTIAL_FIELD_NAMES =
   "(?:client[_-]?secret|clientSecret|private[_-]?key|privateKey|api[_-]?key|apiKey|access[_-]?token|accessToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|auth[_-]?token|authToken|secret[_-]?key|secretKey|secret|password|passwd|token|authorization|cookie|set-cookie|x-api-key|x-subscription-token|x-goog-api-key|x-auth-token)";
+const CREDENTIAL_FIELD_EXACT_RE = new RegExp(
+  `^${CREDENTIAL_FIELD_NAMES}$`,
+  "i",
+);
 
 const PEM_BLOCK_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi;
@@ -35,16 +39,29 @@ const JWT_RE =
   /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 const VENDOR_KEY_RE =
   /\b(?:sk|pk|fc|ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|AIza|BSA|AKIA)[A-Za-z0-9_-]{10,}\b/g;
-// Escape-aware double-quoted JSON credential values (handles \" and \\ inside values).
-const JSON_QUOTED_CRED_RE = new RegExp(
-  `("${CREDENTIAL_FIELD_NAMES}"\\s*:\\s*")((?:[^"\\\\\\r\\n]|\\\\.)+)(")`,
-  "gi",
-);
+// Generic escape-aware JSON "key": "value" matcher so Unicode/backslash escapes in key names
+// (e.g. "\u0063lient_secret") are canonicalized before checking CREDENTIAL_FIELD_EXACT_RE.
+const JSON_QUOTED_PAIR_RE =
+  /"((?:[^"\\\r\n]|\\.)+)"(\s*:\s*)"((?:[^"\\\r\n]|\\.)*)"/g;
 // Escape-aware single/double-quoted or unquoted key=value / key: value credential fields.
 const KV_CRED_RE = new RegExp(
   `\\b(${CREDENTIAL_FIELD_NAMES}\\s*[:=]\\s*)(?:'(?:[^'\\\\\\r\\n]|\\\\.)+'|"(?:[^"\\\\\\r\\n]|\\\\.)+"|[^\\s"',;}{\\]]{4,})`,
   "gi",
 );
+
+function decodeJsonStringKey(rawKey: string): string {
+  try {
+    const decoded = JSON.parse(`"${rawKey}"`);
+    if (typeof decoded === "string") return decoded;
+  } catch {
+    // Fall back to best-effort Unicode/backslash unescaping for malformed fragments.
+  }
+  return rawKey
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) =>
+      String.fromCharCode(parseInt(hex, 16)),
+    )
+    .replace(/\\(.)/g, "$1");
+}
 
 const MODE_QUESTIONS = {
   [QUESTION_KEY]: {
@@ -73,7 +90,16 @@ export function scrubSensitive(value: string): string {
     .replace(URL_CREDS_RE, "$1[redacted]@")
     .replace(JWT_RE, "[redacted]")
     .replace(VENDOR_KEY_RE, "[redacted]")
-    .replace(JSON_QUOTED_CRED_RE, "$1[redacted]$3")
+    .replace(
+      JSON_QUOTED_PAIR_RE,
+      (full, rawKey: string, sep: string, rawVal: string) => {
+        if (!rawVal) return full;
+        const canonicalKey = decodeJsonStringKey(rawKey).trim();
+        return CREDENTIAL_FIELD_EXACT_RE.test(canonicalKey)
+          ? `"${rawKey}"${sep}"[redacted]"`
+          : full;
+      },
+    )
     .replace(KV_CRED_RE, "$1[redacted]");
 }
 

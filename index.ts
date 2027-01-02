@@ -5,8 +5,8 @@ import {
 import { markdownToText } from "openclaw/plugin-sdk/provider-web-fetch";
 import { Type } from "typebox";
 import {
+  budgetFallbackResultsForHost,
   buildAnswerFootnote,
-  enrichResultSnippetForHost,
   formatTrace,
   synthesizeAnswer,
   UTILITY_SYNTHESIS_TIMEOUT_MS,
@@ -278,15 +278,12 @@ export default definePluginEntry({
             : undefined;
           return {
             ...output,
-            results: output.results.map((row, index) => ({
-              ...row,
-              snippet: enrichResultSnippetForHost(
-                row,
-                output.mode_used,
-                index === 0 ? ignoredNotice : undefined,
-              ),
-              published: row.published_at,
-            })),
+            results: budgetFallbackResultsForHost(
+              output.results,
+              output.mode_used,
+              ignoredNotice,
+              MAX_ANSWER_OUTPUT_BUDGET,
+            ),
           };
         },
       }),

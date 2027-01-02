@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  budgetFallbackResultsForHost,
   buildAnswerFootnote,
   enrichResultSnippetForHost,
   formatStructuredMetadataSuffix,
@@ -233,9 +234,39 @@ describe("synthesizeAnswer", () => {
     expect(enriched.length).toBeLessThanOrEqual(1_500);
     expect(
       enriched.startsWith(
-        "[ignored=ui_lang] | Authors: Alice | DOI: 10.48550/arXiv.2601.00001 | PDF: https://arxiv.org/pdf/2601.00001 | ",
+        "[ignored=ui_lang] | DOI: 10.48550/arXiv.2601.00001 | PDF: https://arxiv.org/pdf/2601.00001 | Authors: Alice | ",
       ),
     ).toBe(true);
+  });
+
+  it("budgets 10 long-URL + long-title fallback rows within host 20,000-char cap so DOI, PDF, and ignored notice survive", () => {
+    const longRows = Array.from({ length: 10 }, (_, i) => ({
+      title: `Paper ${i} ` + "T".repeat(400),
+      url: `https://arxiv.org/abs/2601.0000${i}?pad=${"u".repeat(1_850)}`,
+      snippet: "Abstract prose ".repeat(120),
+      authors: ["Alice", "Bob"],
+      doi: `10.48550/arXiv.2601.0000${i}`,
+      pdf_url: `https://arxiv.org/pdf/2601.0000${i}`,
+    }));
+
+    const budgeted = budgetFallbackResultsForHost(
+      longRows,
+      "academic",
+      "[ignored=ui_lang]",
+      20_000,
+    );
+    expect(budgeted.length).toBeGreaterThanOrEqual(1);
+    expect(budgeted.length).toBeLessThan(10);
+    // Simulate OpenClaw's URL-first, title-before-snippet 20,000-char budget
+    const urlTotal = budgeted.reduce((s, r) => s + r.url.length, 0);
+    const perRow = Math.floor((20_000 - urlTotal) / budgeted.length);
+    for (let i = 0; i < budgeted.length; i++) {
+      const row = budgeted[i];
+      expect(row.title.length + row.snippet.length).toBeLessThanOrEqual(perRow);
+      expect(row.snippet).toContain(`DOI: 10.48550/arXiv.2601.0000${i}`);
+      expect(row.snippet).toContain(`PDF: https://arxiv.org/pdf/2601.0000${i}`);
+    }
+    expect(budgeted[0].snippet).toContain("[ignored=ui_lang]");
   });
 
   it("degrades safely to undefined on error, empty output, stopReason error, or timeout", async () => {

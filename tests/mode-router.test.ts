@@ -8,19 +8,20 @@ afterEach(() => {
 });
 
 describe("scrubSensitive", () => {
-  it("redacts escape-aware JSON credentials, KV secrets, JWTs, URL credentials, and Bearer tokens", () => {
+  it("redacts escape-aware JSON keys (Unicode escapes) and values, KV secrets, JWTs, URL credentials, and Bearer tokens", () => {
     const input =
-      '{"client_secret": "abc\\"def\\\\ghi", "password": "p\\"q"} token=\'x\\\'y\' https://alice:pass123@example.com Bearer tok_1234567890 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig123456789';
+      '{"\\u0063lient_secret": "abc\\"def\\\\ghi", "pass\\u0077ord": "p\\"q", "normal_key": "keep_me"} token=\'x\\\'y\' https://alice:pass123@example.com Bearer tok_1234567890 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig123456789';
     const out = scrubSensitive(input);
     expect(out).not.toContain("abc");
     expect(out).not.toContain("def");
     expect(out).not.toContain("ghi");
+    expect(out).not.toContain('p\\"q');
     expect(out).not.toContain("pass123");
     expect(out).not.toContain("tok_1234567890");
     expect(out).not.toContain("sig123456789");
-    expect(out).toBe(
-      '{"client_secret": "[redacted]", "password": "[redacted]"} token=[redacted] https://[redacted]@example.com [redacted] [redacted]',
-    );
+    expect(out).toContain('"normal_key": "keep_me"');
+    expect(out).toContain('"\\u0063lient_secret": "[redacted]"');
+    expect(out).toContain('"pass\\u0077ord": "[redacted]"');
   });
 });
 
@@ -76,7 +77,7 @@ describe("resolveSearchMode", () => {
     const res = await resolveSearchMode({
       explicitMode: undefined,
       query:
-        'debug {"client_secret": "s1\\"s2\\\\s3"} https://alice:secretpass@api.example.com',
+        'debug {"\\u0063lient_secret": "s1\\"s2\\\\s3"} https://alice:secretpass@api.example.com',
       filters: { language: "en" },
       decisions: { evaluate },
     });
@@ -92,7 +93,7 @@ describe("resolveSearchMode", () => {
     expect("recentTurns" in (seenState ?? {})).toBe(false);
     expect(seenState).toEqual({
       query:
-        'debug {"client_secret": "[redacted]"} https://[redacted]@api.example.com',
+        'debug {"\\u0063lient_secret": "[redacted]"} https://[redacted]@api.example.com',
       filters: { language: "en" },
     });
   });
