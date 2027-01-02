@@ -1,15 +1,40 @@
 import {
-  abortable,
   bearer,
   bodyText,
-  deadline,
   Failure,
+  json,
   post,
   record,
   redactPayload,
   rows,
   text,
+  type SearchMode,
 } from "./shared.js";
+
+const MCP_ENDPOINT = "https://api.anysearch.com/mcp";
+const REST_SEARCH_ENDPOINT = "https://api.anysearch.com/v1/search";
+
+export const PAPER_LABELS = [
+  "Title",
+  "Authors",
+  "OpenAlex ID",
+  "DOI",
+  "Type",
+  "Venue",
+  "Publication date",
+  "Publication year",
+  "Citation count",
+  "Open access",
+] as const;
+
+export const IMAGE_LABELS = [
+  "Source",
+  "Domain",
+  "Dimensions",
+  "Creator",
+  "Author",
+  "License",
+] as const;
 
 type ToolResult = {
   structuredContent?: unknown;
@@ -63,8 +88,6 @@ async function rpcResponse(
   }
 }
 
-const endpoint = "https://api.anysearch.com/mcp";
-
 export async function openAnySearch(key: string, signal: AbortSignal) {
   const headers: Record<string, string> = {
     ...bearer(key),
@@ -73,7 +96,7 @@ export async function openAnySearch(key: string, signal: AbortSignal) {
   };
   let id = 0;
   const initialize = await post(
-    endpoint,
+    MCP_ENDPOINT,
     {
       jsonrpc: "2.0",
       id: ++id,
@@ -95,7 +118,7 @@ export async function openAnySearch(key: string, signal: AbortSignal) {
   const sessionId = initialize.headers.get("mcp-session-id");
   if (sessionId) headers["Mcp-Session-Id"] = sessionId;
   const notification = await post(
-    endpoint,
+    MCP_ENDPOINT,
     { jsonrpc: "2.0", method: "notifications/initialized" },
     signal,
     headers,
@@ -108,7 +131,7 @@ export async function openAnySearch(key: string, signal: AbortSignal) {
   ): Promise<ToolResult> => {
     const callId = ++id;
     const response = await post(
-      endpoint,
+      MCP_ENDPOINT,
       {
         jsonrpc: "2.0",
         id: callId,
@@ -127,405 +150,6 @@ export async function openAnySearch(key: string, signal: AbortSignal) {
 }
 
 type Call = Awaited<ReturnType<typeof openAnySearch>>;
-type Parameter = {
-  name: string;
-  required: boolean;
-  declaration: string | Record<string, unknown>;
-};
-type Subdomain = {
-  name: string;
-  descriptions: string[];
-  parameters: Parameter[];
-};
-
-function markdownTables(markdown: string) {
-  const tables: Record<string, string>[][] = [];
-  let headers: string[] = [];
-  let current: Record<string, string>[] | undefined;
-  for (const line of markdown.split(/\r?\n/)) {
-    if (!/(?<!\\)\|/.test(line)) {
-      headers = [];
-      current = undefined;
-      continue;
-    }
-    const cells = line
-      .trim()
-      .replace(/^\||\|$/g, "")
-      .split(/(?<!\\)\|/)
-      .map((cell) => cell.trim().replace(/^\*\*(.*)\*\*$/, "$1"));
-    if (cells.every((cell) => /^:?-{3,}:?$/.test(cell))) {
-      if (headers.length !== cells.length) continue;
-      current = [];
-      tables.push(current);
-    } else if (current && cells.length === headers.length) {
-      current.push(
-        Object.fromEntries(headers.map((header, i) => [header, cells[i]])),
-      );
-    } else if (!current) {
-      headers = cells.map((cell) => cell.toLowerCase().replace(/[^a-z]/g, ""));
-    }
-  }
-  return tables.flat();
-}
-
-function unquoteMarkdown(value: string) {
-  return value.replace(/`([^`]+)`/g, "$1");
-}
-
-function markdownParameter(declaration: string, required?: boolean): Parameter {
-  const value = unquoteMarkdown(declaration);
-  return {
-    name: value.match(/^[\w-]+/)?.[0] ?? "",
-    required:
-      required ??
-      !/^[\w-]+\?|\(\s*optional\s*\)|\([^)]*,\s*optional\s*\)|:\s*optional$/i.test(
-        value,
-      ),
-    declaration,
-  };
-}
-
-function sectionParameters(markdown: string): Parameter[] {
-  const listed = [...markdown.matchAll(/^-\s+`([\w-]+)`([^\n]*)/gm)].map(
-    ([, name, details]) =>
-      markdownParameter(
-        name + details,
-        /\(required\)/i.test(details) || !/\boptional\b/i.test(details),
-      ),
-  );
-  const tabular = markdownTables(markdown).flatMap((row) => {
-    const name = row.parameter ?? row.parametername ?? row.param ?? row.name;
-    return name
-      ? [
-          {
-            name: unquoteMarkdown(name),
-            required: /^(?:yes|true|required|✅|✓|✔)$/i.test(
-              row.required ?? row.type ?? "",
-            ),
-            declaration: row,
-          },
-        ]
-      : [];
-  });
-  return [...listed, ...tabular];
-}
-
-function parameterContract(parameter: Parameter): string | undefined {
-  if (typeof parameter.declaration === "string") {
-    const suffix = unquoteMarkdown(parameter.declaration)
-      .slice(parameter.name.length)
-      .replace(/\(\s*required\s*\)/gi, "")
-      .replace(/,\s*required\s*\)$/i, ")")
-      .trim();
-    if (!suffix) return "";
-    const match = /^(?::\s*(.+)|\(([^()]*)\))$/.exec(suffix);
-    return (match?.[1] ?? match?.[2])?.trim().toLowerCase();
-  }
-  const declaration = parameter.declaration;
-  // Extra schema fields may impose a format, enum, range, or other constraint.
-  const fields = Object.keys(declaration).filter(
-    (name) =>
-      ![
-        "name",
-        "parameter",
-        "parametername",
-        "param",
-        "required",
-        "type",
-      ].includes(name),
-  );
-  if (fields.some((field) => declaration[field] !== "")) return;
-  if (declaration.type === undefined) return "";
-  return unquoteMarkdown(text(declaration.type)).toLowerCase();
-}
-
-function parameterValue(parameter: Parameter, query: string, count: number) {
-  const contract = parameterContract(parameter);
-  if (
-    parameter.name === "query" &&
-    ["string", "text", "free text", "free-text string"].includes(contract ?? "")
-  )
-    return query;
-  if (
-    ["limit", "count"].includes(parameter.name) &&
-    ["number", "integer", "int"].includes(contract ?? "")
-  )
-    return count;
-}
-
-function hasAdditionalRequirements(description: string): boolean {
-  const nouns =
-    "(?:login credentials?|account|login|authentication|auth|api key|credentials?|registration|stock ticker|ticker|symbol|url|id|date|region)";
-  const negative = new RegExp(
-    `\\b(?:no ${nouns} (?:is |are )?required|no (?:additional |special )?requirements|(?:does not|doesn't) require (?:an? |any )?${nouns})\\b`,
-    "gi",
-  );
-  const content = unquoteMarkdown(description)
-    .replace(
-      /\bno (?:extra |additional |other )?(?:inputs?|params?|parameters?|args?|arguments?|fields?) (?:(?:is|are) )?(?:required|needed)\b/gi,
-      "",
-    )
-    .replace(negative, "")
-    .replace(
-      /\b(?:input|query) (?:is|accepts) (?:an? )?(?:free[- ]text|natural[- ]language)(?: string| query)?\b/gi,
-      "",
-    );
-  return /\b(?:requires?|required|mandatory|prerequisites?|must|needs?|necessary|only|limited to|restricted to|valid (?:ticker|symbol|url|id|date|region)|expects? (?:an? |the )?(?!free[- ]text|natural[- ]language)|(?:takes?|accepts?|uses?|supply|provide|enter|pass) (?:an? |the )?(?:ticker|stock symbol|symbol|url|id|identifier|date|region|structured (?:input|query))\b|(?:input|query) (?:format|pattern|syntax))\b/i.test(
-    content,
-  );
-}
-
-function discover(result: ToolResult, domain: string): Subdomain[] {
-  const validName = (name: string) =>
-    name.startsWith(`${domain}.`) &&
-    name.length > domain.length + 1 &&
-    /^[\w.-]+$/.test(name);
-  const structured = record(result.structuredContent);
-  const entries = rows(
-    structured.sub_domains ??
-      structured.subdomains ??
-      record(structured[domain]).sub_domains,
-  );
-  const named = entries
-    .map(record)
-    .map((row) => ({
-      name: text(row.sub_domain ?? row.name),
-      descriptions: [text(row.description ?? row.purpose)],
-      parameters: rows(row.parameters)
-        .map(record)
-        .map((parameter) => ({
-          name: text(parameter.name),
-          required: parameter.required !== false,
-          declaration: parameter,
-        })),
-    }))
-    .filter((entry) => validName(entry.name));
-
-  const markdown = toolText(result);
-  const headingEntries = markdown
-    .split(/^#{3,6}\s+/m)
-    .slice(1)
-    .map((section) => ({
-      name: section.split(/\s/, 1)[0].replace(/[`*]/g, ""),
-      descriptions: [
-        section
-          .split(/\r?\n/)
-          .slice(1)
-          .join("\n")
-          .split(/^\s*(?:\*\*)?Parameters\b|^\s*[-*]\s+`|^\s*\|/im, 1)[0]
-          .trim(),
-      ],
-      parameters: sectionParameters(section),
-    }));
-  const tableEntries = markdownTables(markdown).map((row) => {
-    const parameters = [
-      row.requiredparameters ?? row.requiredparams ?? row.required,
-      row.params ?? row.parameters,
-    ].flatMap((field) =>
-      (field ?? "").split(/[,;](?![^()]*\))|<br\s*\/?>/i).flatMap((value) => {
-        const parameter = value.trim();
-        if (!parameter || /^(?:none|n\/a|[-–—]+)$/i.test(parameter)) return [];
-        return [markdownParameter(parameter)];
-      }),
-    );
-    return {
-      name: unquoteMarkdown(row.subdomain ?? row.subdomainname ?? ""),
-      descriptions: [row.description ?? row.purpose ?? ""],
-      parameters,
-    };
-  });
-  const found = new Map<string, Subdomain>();
-  const candidates = [...headingEntries, ...tableEntries];
-  const structuredNames = new Set(named.map(({ name }) => name));
-  for (const entry of [...named, ...candidates]) {
-    if (!validName(entry.name)) continue;
-    const existing = found.get(entry.name);
-    if (existing) {
-      existing.descriptions.push(...entry.descriptions);
-      existing.parameters.push(...entry.parameters);
-    } else if (!structuredNames.size || structuredNames.has(entry.name)) {
-      found.set(entry.name, entry);
-    }
-  }
-  return [...found.values()];
-}
-
-function markdownRows(markdown: string) {
-  return markdown
-    .split(/^#{2,5}\s+\d+\.\s+/m)
-    .slice(1)
-    .flatMap((block) => {
-      const title = block.split(/\r?\n/, 1)[0];
-      const url = block.match(/^-\s+\*\*URL\*\*:\s*(https?:\/\/\S+)/m)?.[1];
-      if (!url) return [];
-      const published_at = block.match(/^-\s+\*\*Published\*\*:\s*(.+)$/m)?.[1];
-      const snippet = block
-        .split(/\r?\n/)
-        .filter((line) => /^- (?!\*\*)/.test(line))
-        .map((line) => line.slice(2))
-        .join(" ");
-      return [{ title, url, snippet, published_at }];
-    });
-}
-
-function structuredRows(value: unknown): unknown[] {
-  if (Array.isArray(value))
-    return value.flatMap((entry) => {
-      const row = record(entry);
-      return row.url || row.link || row.image_url || row.imageUrl
-        ? [row]
-        : structuredRows(row);
-    });
-  const row = record(value);
-  const children = row.results ?? row.items ?? row.responses ?? row.data;
-  return row.error || row.isError || children === undefined
-    ? []
-    : structuredRows(children);
-}
-
-function requestIds(
-  result: ToolResult,
-): { request_id: string; score: number }[] {
-  const feedback = new Map<string, number>();
-  const add = (id: unknown, score: number) => {
-    const value = text(id);
-    if (value && !feedback.has(value)) feedback.set(value, score);
-  };
-  function visit(value: unknown) {
-    if (Array.isArray(value)) {
-      value.forEach(visit);
-      return;
-    }
-    const row = record(value);
-    if (row.error || row.isError) return;
-    add(
-      row.request_id ?? record(row._meta).request_id,
-      structuredRows(row).length ? 4 : 1,
-    );
-    for (const key of ["results", "responses", "data"]) {
-      if (row[key] !== undefined) visit(row[key]);
-    }
-  }
-  visit(result.structuredContent);
-  add(
-    record(result._meta).request_id,
-    markdownRows(toolText(result)).length ? 4 : 1,
-  );
-  for (const block of rows(result.content)) {
-    const value = record(block);
-    const markdown = text(value.text);
-    add(record(value._meta).request_id, markdownRows(markdown).length ? 4 : 1);
-    for (const query of markdown.split(/^## Query \d+:/m)) {
-      for (const match of query.matchAll(/^request_id:\s*["']?([\w-]+)/gm)) {
-        add(match[1], markdownRows(query).length ? 4 : 1);
-      }
-    }
-  }
-  return Array.from(feedback, ([request_id, score]) => ({
-    request_id,
-    score,
-  })).slice(0, 10);
-}
-
-const domains = {
-  tech: "code",
-  academic: "academic",
-  social: "social_media",
-  images: "resource",
-} as const;
-
-export function createAnySearch() {
-  const cache = new Map<string, { until: number; subdomains: Subdomain[] }>();
-  const pending = new Map<string, Promise<Subdomain[]>>();
-
-  async function subdomains(domain: string, call: Call) {
-    const cached = cache.get(domain);
-    if (cached && cached.until > Date.now()) return cached.subdomains;
-    let active = pending.get(domain);
-    if (!active) {
-      active = call("get_sub_domains", { domains: [domain] })
-        .then((result) => {
-          const found = [
-            ...new Map(
-              discover(result, domain).map((entry) => [entry.name, entry]),
-            ).values(),
-          ];
-          if (found.length)
-            cache.set(domain, {
-              until: Date.now() + 86_400_000,
-              subdomains: found,
-            });
-          return found;
-        })
-        .catch(() => [])
-        .finally(() => pending.delete(domain));
-      pending.set(domain, active);
-    }
-    return active;
-  }
-
-  return async (call: Call, query: string, mode: string, count: number) => {
-    const generic = { query, max_results: count };
-    let method = "search";
-    let args: Record<string, unknown> = generic;
-    if (mode === "news") {
-      args = { ...generic, domain: "general", sub_domain: "general.realtime" };
-    } else if (Object.hasOwn(domains, mode)) {
-      const domain = domains[mode as keyof typeof domains];
-      const found = await subdomains(domain, call);
-      const selected = [...found].sort((a, b) =>
-        mode === "images"
-          ? Number(b.name.endsWith(".image")) -
-            Number(a.name.endsWith(".image"))
-          : 0,
-      );
-      const queries = selected
-        .flatMap((entry) => {
-          if (entry.descriptions.some(hasAdditionalRequirements)) return [];
-          const required = entry.parameters.filter(
-            (parameter) => parameter.required,
-          );
-          const pairs = required.map(
-            (parameter) =>
-              [
-                parameter.name,
-                parameterValue(parameter, query, count),
-              ] as const,
-          );
-          if (pairs.some(([, value]) => value === undefined)) return [];
-          return [
-            {
-              ...generic,
-              domain,
-              sub_domain: entry.name,
-              ...(pairs.length
-                ? { sub_domain_params: Object.fromEntries(pairs) }
-                : {}),
-            },
-          ];
-        })
-        .slice(0, 3);
-      if (queries.length >= 2) {
-        method = "batch_search";
-        args = { queries };
-      } else if (queries.length === 1) {
-        args = queries[0];
-      } else if (mode === "images") {
-        return [];
-      }
-    }
-    const result = await call(method, args);
-    const feedbacks = requestIds(result);
-    if (feedbacks.length) {
-      const signal = deadline(5_000);
-      void abortable(signal, () => call("score", { feedbacks }, signal)).catch(
-        () => {},
-      );
-    }
-    const structured = structuredRows(result.structuredContent);
-    return structured.length ? structured : markdownRows(toolText(result));
-  };
-}
 
 export async function anySearchExtract(call: Call, url: string) {
   const result = await call("extract", { url });
@@ -535,4 +159,239 @@ export async function anySearchExtract(call: Call, url: string) {
     title: text(value.title),
     url: text(value.url),
   };
+}
+
+export function parseAnySearchFields(
+  input: string,
+  labels: readonly string[],
+): Record<string, string> {
+  if (!input) return {};
+  const escaped = labels.map((l) => l.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const splitter = new RegExp(`(?:^|\\s)(${escaped.join("|")}): `);
+  const parts = input.split(splitter);
+  const fields: Record<string, string> = {};
+  for (let i = 1; i + 1 < parts.length; i += 2) {
+    const label = parts[i];
+    const value = parts[i + 1]?.trim() ?? "";
+    if (label && value) fields[label] = value;
+  }
+  return fields;
+}
+
+function parsePaperRow(row: Record<string, unknown>) {
+  const url = text(row.url);
+  if (!url) return undefined;
+  const content = text(row.content);
+  const sepIndex = content.indexOf(" Abstract: ");
+  const header = sepIndex === -1 ? content : content.slice(0, sepIndex);
+  const abstract =
+    sepIndex === -1
+      ? ""
+      : content.slice(sepIndex + " Abstract: ".length).trim();
+  const fields = parseAnySearchFields(header, PAPER_LABELS);
+  const authors = (fields.Authors ?? "")
+    .split(", ")
+    .map((a) => a.trim())
+    .filter(Boolean);
+  const doi = (fields.DOI ?? "").replace(/^https?:\/\/doi\.org\//i, "").trim();
+  const venue = fields.Venue || undefined;
+  const pdfUrl = url.includes("//arxiv.org/abs/")
+    ? url.replace("/abs/", "/pdf/")
+    : undefined;
+  const publishedAt =
+    text(row.published_at) ||
+    fields["Publication date"] ||
+    fields["Publication year"] ||
+    undefined;
+
+  return {
+    url,
+    title: text(row.title) || url,
+    snippet: abstract || text(row.snippet) || "",
+    ...(publishedAt ? { published_at: publishedAt } : {}),
+    ...(authors.length ? { authors } : {}),
+    ...(venue ? { venue } : {}),
+    ...(doi ? { doi } : {}),
+    ...(pdfUrl ? { pdf_url: pdfUrl } : {}),
+  };
+}
+
+function parseImageRow(row: Record<string, unknown>) {
+  const url = text(row.url);
+  if (!url) return undefined;
+  const content = text(row.content);
+  const spaceIdx = content.indexOf(" ");
+  const imgSrc = spaceIdx === -1 ? content : content.slice(0, spaceIdx);
+  const info = spaceIdx === -1 ? "" : content.slice(spaceIdx + 1);
+  if (!imgSrc.startsWith("https://") && !imgSrc.startsWith("http://")) {
+    return undefined;
+  }
+  const fields = parseAnySearchFields(info, IMAGE_LABELS);
+  const resolution = fields.Dimensions
+    ? fields.Dimensions.replace(/x/i, " x ")
+    : undefined;
+  const author = fields.Author || fields.Creator || "";
+  const snippetParts = [fields.Source, resolution, author].filter(Boolean);
+
+  return {
+    url,
+    img_src: imgSrc,
+    title: text(row.title) || "",
+    snippet: snippetParts.join(" | "),
+    ...(resolution ? { resolution } : {}),
+  };
+}
+
+function parseWebRow(row: Record<string, unknown>) {
+  const url = text(row.url);
+  if (!url) return undefined;
+  const publishedAt = text(row.published_at) || undefined;
+  return {
+    url,
+    title: text(row.title) || url,
+    snippet: text(row.snippet) || text(row.content) || "",
+    ...(publishedAt ? { published_at: publishedAt } : {}),
+  };
+}
+
+async function postRestSearch(
+  options: {
+    query: string;
+    maxResults: number;
+    tag?: string;
+    tagParams?: Record<string, unknown>;
+    language?: string;
+    apiKey?: string;
+  },
+  signal: AbortSignal,
+): Promise<Record<string, unknown>[]> {
+  const body: Record<string, unknown> = {
+    query: options.query,
+    max_results: options.maxResults,
+  };
+  if (options.tag) {
+    body.tag = options.tag;
+    if (options.tagParams && Object.keys(options.tagParams).length > 0) {
+      body.params = options.tagParams;
+    }
+  }
+  if (options.language) {
+    body.language = options.language;
+  }
+  const headers: Record<string, string> = options.apiKey
+    ? bearer(options.apiKey)
+    : {};
+  const response = await json(
+    await post(REST_SEARCH_ENDPOINT, body, signal, headers),
+    options.apiKey ?? "",
+  );
+  if (response.code !== 0) {
+    throw new Failure("backend_error");
+  }
+  const data = record(response.data);
+  return rows(data.results).map(record);
+}
+
+export type AnySearchRestParams = {
+  query: string;
+  mode: SearchMode;
+  count: number;
+  language?: string;
+  apiKey?: string;
+};
+
+export async function anySearchRest(
+  params: AnySearchRestParams,
+  signal: AbortSignal,
+): Promise<Record<string, unknown>[]> {
+  signal.throwIfAborted();
+  const maxResults = Math.max(1, Math.min(10, params.count));
+
+  if (params.mode === "tech") {
+    const [docRes, qaRes] = await Promise.allSettled([
+      postRestSearch(
+        {
+          query: params.query,
+          maxResults,
+          tag: "code.doc",
+          language: params.language,
+          apiKey: params.apiKey,
+        },
+        signal,
+      ),
+      postRestSearch(
+        {
+          query: params.query,
+          maxResults,
+          tag: "code.qa",
+          language: params.language,
+          apiKey: params.apiKey,
+        },
+        signal,
+      ),
+    ]);
+    if (docRes.status === "rejected" && qaRes.status === "rejected") {
+      throw docRes.reason;
+    }
+    const merged: Record<string, unknown>[] = [];
+    const seen = new Set<string>();
+    const combined = [
+      ...(docRes.status === "fulfilled" ? docRes.value : []),
+      ...(qaRes.status === "fulfilled" ? qaRes.value : []),
+    ];
+    for (const raw of combined) {
+      const parsed = parseWebRow(raw);
+      if (!parsed || seen.has(parsed.url)) continue;
+      seen.add(parsed.url);
+      merged.push(parsed);
+    }
+    return merged;
+  }
+
+  if (params.mode === "academic") {
+    const rawRows = await postRestSearch(
+      {
+        query: params.query,
+        maxResults,
+        tag: "academic.paper",
+        language: params.language,
+        apiKey: params.apiKey,
+      },
+      signal,
+    );
+    return rawRows
+      .map(parsePaperRow)
+      .filter((item): item is NonNullable<typeof item> => item !== undefined);
+  }
+
+  if (params.mode === "images") {
+    const rawRows = await postRestSearch(
+      {
+        query: params.query,
+        maxResults,
+        tag: "resource.image",
+        tagParams: { type: "discover" },
+        language: params.language,
+        apiKey: params.apiKey,
+      },
+      signal,
+    );
+    return rawRows
+      .map(parseImageRow)
+      .filter((item): item is NonNullable<typeof item> => item !== undefined);
+  }
+
+  // general, social, news -> general web search (tag omitted)
+  const rawRows = await postRestSearch(
+    {
+      query: params.query,
+      maxResults,
+      language: params.language,
+      apiKey: params.apiKey,
+    },
+    signal,
+  );
+  return rawRows
+    .map(parseWebRow)
+    .filter((item): item is NonNullable<typeof item> => item !== undefined);
 }

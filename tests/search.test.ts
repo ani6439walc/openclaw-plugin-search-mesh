@@ -1,14 +1,26 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createSearch, searchModes } from "../src/search.js";
+import { createSearch, MODE_CHAINS, searchModes } from "../src/search.js";
+import type { Settings } from "../src/shared.js";
 import {
   config,
   fakeDeadlines,
   jsonResponse,
   keyless,
-  mockMcp,
   requestBody,
   sample,
 } from "./fixtures.js";
+
+const searxOnly: Settings = {
+  ...keyless,
+  chains: {
+    general: ["searxng"],
+    news: ["searxng"],
+    tech: ["searxng"],
+    academic: ["searxng"],
+    social: ["searxng"],
+    images: ["searxng"],
+  },
+};
 
 afterEach(() => {
   vi.useRealTimers();
@@ -18,20 +30,21 @@ afterEach(() => {
 
 describe("search routing", () => {
   const modes = [
-    ["general", "general", "web", undefined, "credible sources"],
-    ["news", "news", "news", undefined, "publication dates"],
-    ["tech", "it", "web", ["developer"], "GitHub repositories"],
-    ["academic", "science", "web", ["research"], "PubMed"],
-    ["social", "general", "web", undefined, "Hacker News"],
-    ["images", "images", "images", undefined, undefined],
+    ["general", "general", "web", "credible sources"],
+    ["news", "news", "news", "publication dates"],
+    ["tech", "it", "web", "GitHub repositories"],
+    ["academic", "science", "papers", "PubMed"],
+    ["social", "general", "web", "Hacker News"],
+    ["images", "images", "images", undefined],
   ] as const;
+
   it.each(modes)(
-    "maps %s to providers, category and freshness",
-    async (mode, category, source, categories, guide) => {
+    "routes %s through its per-mode MODE_CHAINS order with aligned backend payloads",
+    async (mode, category, firecrawlSource, guide) => {
       const called: string[] = [];
       const mock = vi.fn(async (raw: string | URL, init?: RequestInit) => {
         const url = new URL(raw);
-        const body = requestBody(init);
+        const body = init?.body ? requestBody(init) : {};
         if (url.hostname.includes("googleapis")) {
           called.push("gemini");
           expect(body.contents[0].parts[0].text).toContain(guide);
@@ -39,18 +52,29 @@ describe("search routing", () => {
           expect(body.tools).toEqual([{ google_search: {} }]);
           return jsonResponse({ candidates: [] });
         }
+        if (url.hostname === "api.search.brave.com") {
+          called.push("brave");
+          expect(url.searchParams.get("freshness")).toBe("pw");
+          return jsonResponse({ web: { results: [] } });
+        }
         if (url.hostname === "api.anysearch.com") {
-          if (body.method === "initialize") called.push("anysearch");
-          return mockMcp(init, () => ({ structuredContent: { results: [] } }));
+          if (called.at(-1) !== "anysearch") called.push("anysearch");
+          expect(url.pathname).toBe("/v1/search");
+          return jsonResponse({ code: 0, data: { results: [] } });
         }
         if (url.hostname === "api.firecrawl.dev") {
           called.push("firecrawl");
-          expect(body).toMatchObject({
-            sources: [source],
-            tbs: "qdr:w",
-            limit: 5,
-          });
-          expect(body.categories).toEqual(categories);
+          expect(body.scrapeOptions).toBeUndefined();
+          expect(body.sources).toEqual([firecrawlSource]);
+          expect(body.limit).toBe(5);
+          if (firecrawlSource === "papers") {
+            expect(body.tbs).toBeUndefined();
+            expect(body.date?.from).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+          } else if (firecrawlSource === "images") {
+            expect(body.tbs).toBeUndefined();
+          } else {
+            expect(body.tbs).toBe("qdr:w");
+          }
           return jsonResponse({ data: {} });
         }
         called.push("searxng");
@@ -63,18 +87,186 @@ describe("search routing", () => {
         { query: "topic", mode, freshness: "week" },
         config,
       );
+      if (mode === "images") {
+        // images chain is anysearch -> searxng -> firecrawl; searxng succeeds before firecrawl
+        expect(called).toEqual(["anysearch", "searxng"]);
+      } else {
+        expect(called).toEqual([...MODE_CHAINS[mode]]);
+      }
+      expect(output.mode_used).toBe(mode);
       expect(output.results).toEqual([sample]);
-      expect(called).toEqual(
-        mode === "images"
-          ? ["firecrawl", "anysearch", "searxng"]
-          : ["gemini", "anysearch", "firecrawl", "searxng"],
-      );
       expect(output.fallback_trace.at(-1)).toEqual({
         engine: "searxng",
         status: "ok",
       });
     },
   );
+
+  it("supports Firecrawl native academic papers with primaryId URLs and pdf_url, without scrapeOptions", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (raw: string | URL, init?: RequestInit) => {
+        const url = new URL(raw);
+        expect(url.hostname).toBe("api.firecrawl.dev");
+        const body = requestBody(init);
+        expect(body.sources).toEqual(["papers"]);
+        expect(body.scrapeOptions).toBeUndefined();
+        expect(body.tbs).toBeUndefined();
+        expect(body.date).toEqual({ from: "2026-01-01" });
+        return jsonResponse({
+          success: true,
+          data: {
+            papers: [
+              {
+                primaryId: "arxiv:2601.00001",
+                title: "Scaling Reasoning",
+                abstract: "Paper abstract text.",
+                authors: ["Alice", "Bob"],
+                ids: { doi: ["10.48550/arXiv.2601.00001"] },
+                createdDate: "2026-01-15",
+              },
+              {
+                primaryId: "doi:10.1000/xyz",
+                title: "DOI Paper",
+                abstract: "DOI abstract.",
+                createdDate: "2026-02-01",
+              },
+              {
+                primaryId: "pmcid:PMC123456",
+                title: "PMC Paper",
+                abstract: "Bio abstract.",
+              },
+              {
+                primaryId: "pmid:98765432",
+                title: "PubMed Paper",
+                abstract: "Med abstract.",
+              },
+              {
+                primaryId: "unknown:123",
+                title: "Ignored Unknown Namespace",
+              },
+            ],
+          },
+        });
+      }),
+    );
+
+    const out = await createSearch()(
+      { query: "scaling", mode: "academic", date_after: "2026-01-01" },
+      config,
+    );
+    expect(out.engine_used).toBe("firecrawl");
+    expect(out.results).toEqual([
+      {
+        title: "Scaling Reasoning",
+        url: "https://arxiv.org/abs/2601.00001",
+        snippet: "Paper abstract text.",
+        published_at: "2026-01-15",
+        authors: ["Alice", "Bob"],
+        doi: "10.48550/arXiv.2601.00001",
+        pdf_url: "https://arxiv.org/pdf/2601.00001",
+      },
+      {
+        title: "DOI Paper",
+        url: "https://doi.org/10.1000/xyz",
+        snippet: "DOI abstract.",
+        published_at: "2026-02-01",
+        doi: "10.1000/xyz",
+      },
+      {
+        title: "PMC Paper",
+        url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC123456",
+        snippet: "Bio abstract.",
+      },
+      {
+        title: "PubMed Paper",
+        url: "https://pubmed.ncbi.nlm.nih.gov/98765432",
+        snippet: "Med abstract.",
+      },
+    ]);
+  });
+
+  it("supports Firecrawl images fallback without sending tbs or scrapeOptions", async () => {
+    let firecrawlBody: Record<string, any> | undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (raw: string | URL, init?: RequestInit) => {
+        const url = new URL(raw);
+        if (url.hostname === "api.anysearch.com") {
+          return jsonResponse({ code: 0, data: { results: [] } });
+        }
+        if (url.hostname.includes("searx")) {
+          return jsonResponse({ results: [] });
+        }
+        firecrawlBody = requestBody(init);
+        return jsonResponse({
+          success: true,
+          data: {
+            images: [
+              {
+                url: "https://example.com/gallery",
+                imageUrl: "https://cdn.example.com/pic.png",
+                title: "Gallery Pic",
+                imageWidth: 1200,
+                imageHeight: 800,
+              },
+            ],
+          },
+        });
+      }),
+    );
+
+    const out = await createSearch()(
+      { query: "sunset", mode: "images", freshness: "week" },
+      config,
+    );
+    expect(out.engine_used).toBe("firecrawl");
+    expect(firecrawlBody?.sources).toEqual(["images"]);
+    expect(firecrawlBody?.tbs).toBeUndefined();
+    expect(firecrawlBody?.scrapeOptions).toBeUndefined();
+    expect(out.results).toEqual([
+      {
+        title: "Gallery Pic",
+        url: "https://cdn.example.com/pic.png",
+        snippet: "Dimensions: 1200 x 800",
+        img_src: "https://cdn.example.com/pic.png",
+        resolution: "1200 x 800",
+      },
+    ]);
+  });
+
+  it("supports per-mode chains override via config", async () => {
+    const called: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (raw: string | URL) => {
+        const host = new URL(raw).hostname;
+        if (host === "api.search.brave.com") {
+          called.push("brave");
+          return jsonResponse({
+            web: {
+              results: [
+                {
+                  url: sample.url,
+                  title: sample.title,
+                  description: sample.snippet,
+                },
+              ],
+            },
+          });
+        }
+        called.push(host);
+        return jsonResponse({}, 500);
+      }),
+    );
+
+    const out = await createSearch()(
+      { query: "custom chain", mode: "general" },
+      { ...config, chains: { general: ["brave", "searxng"] } },
+    );
+    expect(called).toEqual(["brave"]);
+    expect(out.engine_used).toBe("brave");
+  });
 
   it("extracts Gemini grounding chunks, snippets and summary", async () => {
     vi.stubGlobal(
@@ -113,24 +305,32 @@ describe("search routing", () => {
   });
 
   it.each([401, 403, 429, 500, 503])(
-    "falls back on HTTP %s without showing provider body",
+    "falls back from Gemini on HTTP %s to Brave without showing provider body",
     async (status) => {
       vi.stubGlobal(
         "fetch",
-        vi.fn(async (url: string | URL, init?: RequestInit) => {
+        vi.fn(async (url: string | URL) => {
           if (String(url).includes("googleapis"))
             return jsonResponse({ error: "fake-test-key" }, status);
-          return mockMcp(init, () => ({
-            structuredContent: { results: [sample] },
-          }));
+          return jsonResponse({
+            web: {
+              results: [
+                {
+                  url: sample.url,
+                  title: sample.title,
+                  description: sample.snippet,
+                },
+              ],
+            },
+          });
         }),
       );
       const result = await createSearch()({ query: "status" }, config);
       expect(result).toMatchObject({
-        engine_used: "anysearch",
+        engine_used: "brave",
         fallback_trace: [
           { engine: "gemini", status: `http_${status}` },
-          { engine: "anysearch", status: "ok" },
+          { engine: "brave", status: "ok" },
         ],
       });
       expect(JSON.stringify(result)).not.toContain("fake-test-key");
@@ -163,7 +363,7 @@ describe("search routing", () => {
     expect(JSON.stringify(result)).not.toContain("fake-test-key");
   });
 
-  it("skips missing keys and falls back after network errors", async () => {
+  it("records 0ms skipped:no_key for missing keys and allows anonymous AnySearch before falling back to SearXNG", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => {
@@ -172,12 +372,14 @@ describe("search routing", () => {
     );
     expect(await createSearch()({ query: "failure" }, keyless)).toEqual({
       engine_used: null,
+      mode_used: "general",
       results: [],
       ignored_params: [],
       fallback_trace: [
-        { engine: "gemini", status: "missing_credential" },
-        { engine: "anysearch", status: "missing_credential" },
-        { engine: "firecrawl", status: "missing_credential" },
+        { engine: "gemini", status: "skipped:no_key" },
+        { engine: "brave", status: "skipped:no_key" },
+        { engine: "anysearch", status: "network_error" },
+        { engine: "firecrawl", status: "skipped:no_key" },
         { engine: "searxng", status: "network_error" },
       ],
     });
@@ -190,10 +392,10 @@ describe("search routing", () => {
     vi.setSystemTime(0);
     const search = createSearch();
     const args = { query: "cache" };
-    const initial = await search(args, keyless);
+    const initial = await search(args, searxOnly);
     initial.results[0].title = "caller modification";
     vi.setSystemTime(899_999);
-    expect((await search(args, keyless)).results[0]).toEqual(sample);
+    expect((await search(args, searxOnly)).results[0]).toEqual(sample);
     expect(mock).toHaveBeenCalledTimes(1);
     for (const other of [
       { query: "different" },
@@ -201,11 +403,11 @@ describe("search routing", () => {
       { count: 6 },
       { freshness: "day" },
     ]) {
-      await search({ ...args, ...other }, keyless);
+      await search({ ...args, ...other }, searxOnly);
     }
     expect(mock).toHaveBeenCalledTimes(5);
     vi.setSystemTime(900_000);
-    await search(args, keyless);
+    await search(args, searxOnly);
     expect(mock).toHaveBeenCalledTimes(6);
   });
 
@@ -213,24 +415,24 @@ describe("search routing", () => {
     const mock = vi.fn(async () => jsonResponse({ results: [sample] }));
     vi.stubGlobal("fetch", mock);
     const search = createSearch();
-    for (let i = 0; i < 256; i++) await search({ query: String(i) }, keyless);
-    await search({ query: "0" }, keyless);
-    await search({ query: "256" }, keyless);
-    await search({ query: "0" }, keyless);
+    for (let i = 0; i < 256; i++) await search({ query: String(i) }, searxOnly);
+    await search({ query: "0" }, searxOnly);
+    await search({ query: "256" }, searxOnly);
+    await search({ query: "0" }, searxOnly);
     expect(mock).toHaveBeenCalledTimes(257);
-    await search({ query: "1" }, keyless);
+    await search({ query: "1" }, searxOnly);
     expect(mock).toHaveBeenCalledTimes(258);
   });
 
-  it("allows SearXNG 12 seconds for cold starts", async () => {
+  it("allows SearXNG 10 seconds for cold starts", async () => {
     fakeDeadlines();
     vi.stubGlobal(
       "fetch",
       vi.fn(() => new Promise(() => {})),
     );
     const finished = vi.fn();
-    const pending = createSearch()({ query: "slow" }, keyless).then(finished);
-    await vi.advanceTimersByTimeAsync(11_999);
+    const pending = createSearch()({ query: "slow" }, searxOnly).then(finished);
+    await vi.advanceTimersByTimeAsync(9_999);
     expect(finished).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     await pending;
@@ -240,19 +442,20 @@ describe("search routing", () => {
     });
   });
 
-  it("caps the full chain at 30 seconds even if requests ignore cancellation", async () => {
+  it("caps the full chain at 30 seconds and truncates last engine timeout to remaining budget", async () => {
     const timer = fakeDeadlines();
     vi.stubGlobal(
       "fetch",
       vi.fn(() => new Promise(() => {})),
     );
+    // general chain: gemini (6s) + brave (4s) + anysearch (6s) + firecrawl (5s) + searxng (10s -> truncated to 9s) = 30s
     const result = createSearch()({ query: "slow" }, config);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(timer.mock.calls.map(([ms]) => ms)).toEqual([
-      30_000, 6_000, 7_000, 5_000, 12_000,
+      30_000, 6_000, 4_000, 6_000, 5_000, 9_000,
     ]);
     expect((await result).fallback_trace.map((step) => step.status)).toEqual(
-      Array(4).fill("timeout"),
+      Array(5).fill("timeout"),
     );
   });
 
@@ -267,23 +470,28 @@ describe("search routing", () => {
     await expect(result).rejects.toThrow("user cancelled");
   });
 
-  it("propagates domain_filter and date_after/date_before across all backends", async () => {
+  it("propagates domain_filter and date_after/date_before across all backends without after:/before: in SearXNG q", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-04-30T12:00:00Z"));
     const seen: Record<string, unknown> = {};
     vi.stubGlobal(
       "fetch",
       vi.fn(async (raw: string | URL, init?: RequestInit) => {
         const url = new URL(raw);
-        const body = requestBody(init);
+        const body = init?.body ? requestBody(init) : {};
         if (url.hostname.includes("googleapis")) {
           seen.geminiPrompt = body.contents[0].parts[0].text;
           seen.geminiTools = body.tools;
           return jsonResponse({}, 429);
         }
+        if (url.hostname === "api.search.brave.com") {
+          seen.braveQ = url.searchParams.get("q");
+          seen.braveFreshness = url.searchParams.get("freshness");
+          return jsonResponse({}, 429);
+        }
         if (url.hostname === "api.anysearch.com") {
-          return mockMcp(init, (_name, args) => {
-            seen.anysearchQuery = args.query;
-            return { structuredContent: { results: [] } };
-          });
+          seen.anysearchQuery = body.query;
+          return jsonResponse({ code: 0, data: { results: [] } });
         }
         if (url.hostname === "api.firecrawl.dev") {
           seen.firecrawlQuery = body.query;
@@ -356,17 +564,20 @@ describe("search routing", () => {
         },
       },
     ]);
+    expect(seen.braveQ).toBe("async (site:docs.python.org OR site:github.com)");
+    expect(seen.braveFreshness).toBe("2026-01-01to2026-04-30");
     expect(seen.anysearchQuery).toBe(
-      "async (site:docs.python.org OR site:github.com) after:2026-01-01 before:2026-04-30",
+      "async (site:docs.python.org OR site:github.com)",
     );
     expect(seen.firecrawlQuery).toBe(
       "async (site:docs.python.org OR site:github.com)",
     );
     expect(seen.firecrawlTbs).toBe("cdr:1,cd_min:1/1/2026,cd_max:4/30/2026");
+    // SearXNG must NOT inject after:/before: into q; uses closest time_range ("year" for ~119 days)
     expect(seen.searxngQuery).toBe(
-      "async (site:docs.python.org OR site:github.com) after:2026-01-01 before:2026-04-30",
+      "async (site:docs.python.org OR site:github.com)",
     );
-    expect(seen.searxngTimeRange).toBeNull();
+    expect(seen.searxngTimeRange).toBe("year");
     expect(output.results).toEqual([
       {
         title: "Valid Subdomain",
@@ -385,9 +596,7 @@ describe("search routing", () => {
   it("handles empty domain_filter array as no-op and accepts leap-day / single-day ranges", async () => {
     const mock = vi.fn(async (raw: string | URL) => {
       const url = new URL(raw);
-      expect(url.searchParams.get("q")).toBe(
-        "leap after:2024-02-29 before:2024-02-29",
-      );
+      expect(url.searchParams.get("q")).toBe("leap");
       return jsonResponse({
         results: [
           {
@@ -405,7 +614,7 @@ describe("search routing", () => {
         date_after: "2024-02-29",
         date_before: "2024-02-29",
       },
-      keyless,
+      searxOnly,
     );
     expect(out.results).toHaveLength(1);
   });
@@ -473,7 +682,7 @@ describe("search routing", () => {
     Array.from({ length: 21 }, (_, i) => `d${i}.example.com`),
   ])("rejects invalid domain_filter: %j", async (domain_filter) => {
     await expect(
-      createSearch()({ query: "test", domain_filter }, keyless),
+      createSearch()({ query: "test", domain_filter }, searxOnly),
     ).rejects.toThrow("invalid_domain_filter");
   });
 
@@ -488,7 +697,7 @@ describe("search routing", () => {
     { date_before: 20260101 },
   ])("rejects invalid date input: %j", async (dates) => {
     await expect(
-      createSearch()({ query: "test", ...dates }, keyless),
+      createSearch()({ query: "test", ...dates }, searxOnly),
     ).rejects.toThrow("invalid_date");
   });
 
@@ -500,12 +709,14 @@ describe("search routing", () => {
           date_after: "2026-05-02",
           date_before: "2026-05-01",
         },
-        keyless,
+        searxOnly,
       ),
     ).rejects.toThrow("invalid_date_range");
   });
 
   it("prefers explicit date bounds over freshness and records freshness in ignored_params", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-03-31T12:00:00Z"));
     let seenUrl: URL | undefined;
     vi.stubGlobal(
       "fetch",
@@ -521,31 +732,32 @@ describe("search routing", () => {
         date_after: "2026-01-01",
         date_before: "2026-03-31",
       },
-      keyless,
+      searxOnly,
     );
-    expect(seenUrl?.searchParams.get("q")).toBe(
-      "releases after:2026-01-01 before:2026-03-31",
-    );
-    expect(seenUrl?.searchParams.get("time_range")).toBeNull();
+    expect(seenUrl?.searchParams.get("q")).toBe("releases");
+    expect(seenUrl?.searchParams.get("time_range")).toBe("year");
     expect(out.ignored_params).toEqual(["freshness"]);
   });
 
-  it("forwards country and language (with search_lang fallback) per backend and silently ignores unsupported fields", async () => {
+  it("forwards country and language (with search_lang fallback) per backend and merges language+country for SearXNG/AnySearch", async () => {
     const seen: Record<string, unknown> = {};
     vi.stubGlobal(
       "fetch",
       vi.fn(async (raw: string | URL, init?: RequestInit) => {
         const url = new URL(raw);
-        const body = requestBody(init);
+        const body = init?.body ? requestBody(init) : {};
         if (url.hostname.includes("googleapis")) {
           seen.geminiPrompt = body.contents[0].parts[0].text;
           return jsonResponse({}, 429);
         }
+        if (url.hostname === "api.search.brave.com") {
+          seen.braveCountry = url.searchParams.get("country");
+          seen.braveLang = url.searchParams.get("search_lang");
+          return jsonResponse({}, 429);
+        }
         if (url.hostname === "api.anysearch.com") {
-          return mockMcp(init, (_name, args) => {
-            seen.anysearchQuery = args.query;
-            return { structuredContent: { results: [] } };
-          });
+          seen.anysearchBody = body;
+          return jsonResponse({ code: 0, data: { results: [] } });
         }
         if (url.hostname === "api.firecrawl.dev") {
           seen.firecrawlBody = body;
@@ -560,7 +772,7 @@ describe("search routing", () => {
       {
         query: "openclaw",
         country: "tw",
-        search_lang: "zh_Hant_tw",
+        search_lang: "zh",
         ui_lang: "zh-TW",
         max_tokens: 4000,
         max_tokens_per_page: 1024,
@@ -569,10 +781,13 @@ describe("search routing", () => {
       config,
     );
     expect(seen.geminiPrompt).toEqual(expect.stringContaining("country TW"));
-    expect(seen.geminiPrompt).toEqual(
-      expect.stringContaining("language zh-Hant-TW"),
-    );
-    expect(seen.anysearchQuery).toBe("openclaw");
+    expect(seen.geminiPrompt).toEqual(expect.stringContaining("language zh"));
+    expect(seen.braveCountry).toBe("TW");
+    expect(seen.braveLang).toBe("zh-hans");
+    expect(seen.anysearchBody).toMatchObject({
+      query: "openclaw",
+      language: "zh-TW",
+    });
     expect(seen.firecrawlBody).toMatchObject({
       query: "openclaw",
       country: "TW",
@@ -581,8 +796,8 @@ describe("search routing", () => {
     expect(seen.searxngLanguage).toBe("zh-TW");
     expect(seen.searxngCountry).toBeNull();
     expect(out.engine_used).toBe("searxng");
+    // country was merged into SearXNG language zh-TW so it is NOT ignored
     expect(out.ignored_params).toEqual([
-      "country",
       "max_tokens",
       "max_tokens_per_page",
       "ui_lang",
@@ -599,8 +814,8 @@ describe("search routing", () => {
         return jsonResponse({ results: [sample] });
       }),
     );
-    const customSearx = {
-      ...keyless,
+    const customSearx: Settings = {
+      ...searxOnly,
       searxngUrl: "https://searx.example/search?format=json&language=en",
     };
     const search = createSearch();
@@ -837,16 +1052,21 @@ describe("search routing", () => {
     ]);
   });
 
-  it("silently ignores country and language on AnySearch without mutating the query", async () => {
-    let seenQuery = "";
+  it("forwards language on AnySearch REST without mutating query", async () => {
+    let seenBody: Record<string, any> | undefined;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (raw: string | URL, init?: RequestInit) => {
         const url = new URL(raw);
-        if (url.hostname.includes("googleapis")) return jsonResponse({}, 429);
-        return mockMcp(init, (_name, args) => {
-          seenQuery = String(args.query);
-          return { structuredContent: { results: [sample] } };
+        if (
+          url.hostname.includes("googleapis") ||
+          url.hostname === "api.search.brave.com"
+        )
+          return jsonResponse({}, 429);
+        seenBody = requestBody(init);
+        return jsonResponse({
+          code: 0,
+          data: { results: [sample] },
         });
       }),
     );
@@ -859,8 +1079,11 @@ describe("search routing", () => {
       config,
     );
     expect(out.engine_used).toBe("anysearch");
-    expect(seenQuery).toBe("typescript");
-    expect(out.ignored_params).toEqual(["country", "language"]);
+    expect(seenBody).toMatchObject({
+      query: "typescript",
+      language: "en-US",
+    });
+    expect(out.ignored_params).toEqual(["country"]);
   });
 
   it("silently ignores malformed country/language values and keys cache independently by country and language", async () => {
@@ -869,18 +1092,18 @@ describe("search routing", () => {
     const search = createSearch();
     const invalid = await search(
       { query: "k", country: "INVALID", language: "bad lang!" },
-      keyless,
+      searxOnly,
     );
     expect(invalid.ignored_params).toEqual(["country", "language"]);
     expect(mock).toHaveBeenCalledTimes(1);
 
-    await search({ query: "k", country: "TW" }, keyless);
+    await search({ query: "k", country: "TW" }, searxOnly);
     expect(mock).toHaveBeenCalledTimes(2);
-    await search({ query: "k", country: "JP" }, keyless);
+    await search({ query: "k", country: "JP" }, searxOnly);
     expect(mock).toHaveBeenCalledTimes(3);
-    await search({ query: "k", country: "TW", language: "zh-TW" }, keyless);
+    await search({ query: "k", country: "TW", language: "zh-TW" }, searxOnly);
     expect(mock).toHaveBeenCalledTimes(4);
-    await search({ query: "k", country: "TW", language: "en-US" }, keyless);
+    await search({ query: "k", country: "TW", language: "en-US" }, searxOnly);
     expect(mock).toHaveBeenCalledTimes(5);
     // Same effective search with extra ignored param hits cache and reports new sanitized ignored_params
     const cachedHit = await search(
@@ -891,7 +1114,7 @@ describe("search routing", () => {
         ui_lang: "zh-TW",
         "raw_secret\nkey": "x",
       },
-      keyless,
+      searxOnly,
     );
     expect(mock).toHaveBeenCalledTimes(5);
     expect(cachedHit.ignored_params).toEqual([
@@ -924,7 +1147,7 @@ describe("search routing", () => {
     );
     const out = await createSearch()(
       { query: "moon", date_after: "2026-01-01" },
-      keyless,
+      searxOnly,
     );
     expect(out.results).toEqual([
       {
@@ -939,13 +1162,16 @@ describe("search routing", () => {
     const mock = vi.fn(async () => jsonResponse({ results: [sample] }));
     vi.stubGlobal("fetch", mock);
     const search = createSearch();
-    await search({ query: "k", domain_filter: ["example.com"] }, keyless);
+    await search({ query: "k", domain_filter: ["example.com"] }, searxOnly);
     await search(
       { query: "k", domain_filter: ["https://WWW.EXAMPLE.COM/"] },
-      keyless,
+      searxOnly,
     );
     expect(mock).toHaveBeenCalledTimes(1);
-    await search({ query: "k", domain_filter: ["other.example.com"] }, keyless);
+    await search(
+      { query: "k", domain_filter: ["other.example.com"] },
+      searxOnly,
+    );
     expect(mock).toHaveBeenCalledTimes(2);
     await search(
       {
@@ -953,7 +1179,7 @@ describe("search routing", () => {
         domain_filter: ["example.com"],
         date_after: "2026-01-01",
       },
-      keyless,
+      searxOnly,
     );
     expect(mock).toHaveBeenCalledTimes(3);
     await search(
@@ -963,7 +1189,7 @@ describe("search routing", () => {
         date_after: "2026-01-01",
         date_before: "2026-06-30",
       },
-      keyless,
+      searxOnly,
     );
     expect(mock).toHaveBeenCalledTimes(4);
     await search(
@@ -973,7 +1199,7 @@ describe("search routing", () => {
         date_after: "2026-01-01",
         date_before: "2026-07-31",
       },
-      keyless,
+      searxOnly,
     );
     expect(mock).toHaveBeenCalledTimes(5);
   });

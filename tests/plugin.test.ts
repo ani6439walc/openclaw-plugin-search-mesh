@@ -131,8 +131,15 @@ it("the actual SDK guard checks redirected hosts before issuing the next request
   expect(fetchImpl).toHaveBeenCalledTimes(1);
 });
 
-function registerProviders() {
+function registerProviders(options?: {
+  decisions?: Record<string, unknown>;
+  getSessionMessages?: ReturnType<typeof vi.fn>;
+}) {
   const debug = vi.fn();
+  const hooks = new Map<
+    string,
+    { handler: (...args: any[]) => any; opts?: Record<string, unknown> }
+  >();
   const api = {
     config: {
       plugins: {
@@ -140,6 +147,7 @@ function registerProviders() {
           "search-mesh": {
             config: {
               geminiApiKey: "fake-provider-key",
+              braveApiKey: "fake-provider-key",
               anySearchApiKey: "fake-provider-key",
               firecrawlApiKey: "fake-provider-key",
             },
@@ -148,13 +156,24 @@ function registerProviders() {
       },
     },
     logger: { debug },
+    runtime: {
+      ...(options?.decisions ? { decisions: options.decisions } : {}),
+      ...(options?.getSessionMessages
+        ? { subagent: { getSessionMessages: options.getSessionMessages } }
+        : {}),
+    },
+    on: vi.fn((name: string, handler: (...args: any[]) => any, opts?: any) => {
+      hooks.set(name, { handler, opts });
+    }),
     registerTool: vi.fn(),
     registerWebFetchProvider: vi.fn(),
     registerWebSearchProvider: vi.fn(),
   };
   entry.register(api as unknown as OpenClawPluginApi);
   return {
+    api,
     debug,
+    hooks,
     search: api.registerWebSearchProvider.mock.calls[0][0].createTool({}),
     fetch: api.registerWebFetchProvider.mock.calls[0][0].createTool({}),
   };
@@ -167,16 +186,18 @@ it("propagates native year freshness through the search provider chain", async (
     "fetch",
     vi.fn(async (input: string | URL, init?: RequestInit) => {
       const target = new URL(input);
-      const body = requestBody(init);
+      const body = init?.body ? requestBody(init) : {};
       if (target.hostname.endsWith("googleapis.com")) {
         hints.push(body.contents[0].parts[0].text);
         return jsonResponse({}, 429);
       }
+      if (target.hostname === "api.search.brave.com") {
+        hints.push(target.searchParams.get("freshness"));
+        return jsonResponse({}, 429);
+      }
       if (target.hostname === "api.anysearch.com") {
-        return mockMcp(init, (_name, args) => {
-          hints.push(args.query);
-          return { structuredContent: { results: [] } };
-        });
+        hints.push(body.query);
+        return jsonResponse({ code: 0, data: { results: [] } });
       }
       if (target.hostname === "api.firecrawl.dev") {
         hints.push(body.tbs);
@@ -186,14 +207,15 @@ it("propagates native year freshness through the search provider chain", async (
       return jsonResponse({ results: [sample] });
     }),
   );
-  const args = { query: "research", freshness: "year" };
+  const args = { query: "research", mode: "general", freshness: "year" };
   expect(await search.execute(args)).toMatchObject({
     engine_used: "searxng",
     results: [sample],
   });
   expect(hints).toEqual([
     expect.stringContaining("past year"),
-    "research (published in the past year)",
+    "py",
+    "research",
     "qdr:y",
     "year",
   ]);
@@ -211,9 +233,7 @@ it("forwards domain_filter and date_after/date_before through the search provide
     vi.fn(async (input: string | URL) => {
       const target = new URL(input);
       if (!target.hostname.includes("searx")) return jsonResponse({}, 429);
-      expect(target.searchParams.get("q")).toBe(
-        "release site:example.com after:2026-01-01 before:2026-12-31",
-      );
+      expect(target.searchParams.get("q")).toBe("release site:example.com");
       return jsonResponse({
         results: [
           {
@@ -234,6 +254,7 @@ it("forwards domain_filter and date_after/date_before through the search provide
   );
   const out = await search.execute({
     query: "release",
+    mode: "general",
     domain_filter: ["WWW.EXAMPLE.COM"],
     date_after: "2026-01-01",
     date_before: "2026-12-31",
@@ -269,15 +290,19 @@ it("returns OpenClaw answer shape ({ content, citations }) without results when 
     ),
   );
   const clean = await search.execute({ query: "answer-clean" });
-  expect(clean).toEqual({
+  expect(clean).toMatchObject({
     engine_used: "gemini",
+    mode_used: "general",
     fallback_trace: [{ engine: "gemini", status: "ok" }],
-    content: "Gemini grounded summary.\n\n[engine=gemini | trace=gemini:ok]",
+    content:
+      "Gemini grounded summary.\n\n[engine=gemini | mode=general | trace=gemini:ok]",
     citations: [{ url: sample.url, title: sample.title }],
   });
   expect("results" in clean).toBe(false);
   expect(debug).toHaveBeenCalledWith(
-    "search-mesh web_search: engine_used=gemini fallback_trace=gemini:ok ignored_params=none",
+    expect.stringContaining(
+      "engine_used=gemini fallback_trace=gemini:ok ignored_params=none",
+    ),
   );
 
   const withIgnored = await search.execute({
@@ -289,31 +314,139 @@ it("returns OpenClaw answer shape ({ content, citations }) without results when 
     "secret_key\ninjected": "sensitive",
     extra_custom: 42,
   });
-  expect(withIgnored).toEqual({
+  expect(withIgnored).toMatchObject({
     engine_used: "gemini",
+    mode_used: "general",
     fallback_trace: [{ engine: "gemini", status: "ok" }],
     ignored_params: ["freshness", "max_tokens", "ui_lang", "unknown:2"],
     content:
-      "Gemini grounded summary.\n\n[engine=gemini | trace=gemini:ok | ignored=freshness,max_tokens,ui_lang,unknown:2]",
+      "Gemini grounded summary.\n\n[engine=gemini | mode=general | trace=gemini:ok | ignored=freshness,max_tokens,ui_lang,unknown:2]",
     citations: [{ url: sample.url, title: sample.title }],
   });
   expect("results" in withIgnored).toBe(false);
   expect(withIgnored.content).not.toContain("secret_key");
   expect(withIgnored.content).not.toContain("extra_custom");
   expect(debug).toHaveBeenCalledWith(
-    "search-mesh web_search: engine_used=gemini fallback_trace=gemini:ok ignored_params=freshness,max_tokens,ui_lang,unknown:2",
+    expect.stringContaining(
+      "engine_used=gemini fallback_trace=gemini:ok ignored_params=freshness,max_tokens,ui_lang,unknown:2",
+    ),
   );
   // Cache hit with different unknown key must not leak prior or new raw key names
   const cachedClean = await search.execute({
     query: "answer-ignored",
     date_after: "2026-01-01",
   });
-  expect(cachedClean).toEqual({
+  expect(cachedClean).toMatchObject({
     engine_used: "gemini",
+    mode_used: "general",
     fallback_trace: [{ engine: "gemini", status: "ok" }],
-    content: "Gemini grounded summary.\n\n[engine=gemini | trace=gemini:ok]",
+    content:
+      "Gemini grounded summary.\n\n[engine=gemini | mode=general | trace=gemini:ok]",
     citations: [{ url: sample.url, title: sample.title }],
   });
+});
+
+it("bridges recent 5 turns via before_tool_call opaque _smCtxId into Decision API, strips _smCtxId, and cleans up in after_tool_call", async () => {
+  const getSessionMessages = vi.fn(async () => ({
+    messages: [
+      { role: "user", content: "I am debugging a TypeScript compiler issue" },
+      { role: "assistant", content: "Let me check the TS 7 docs" },
+    ],
+  }));
+  const evaluate = vi.fn(async (batch: any, opts: any) => {
+    expect(batch.state.recentTurns).toEqual([
+      { role: "user", text: "I am debugging a TypeScript compiler issue" },
+      { role: "assistant", text: "Let me check the TS 7 docs" },
+    ]);
+    expect(opts.agentId).toBe("main");
+    return {
+      status: "ok",
+      result: {
+        model: "decision-mini",
+        answers: {
+          search_mode: {
+            type: "choice",
+            choice: "tech",
+            probabilities: { tech: 0.92, general: 0.08 },
+            confidence: 0.92,
+          },
+        },
+      },
+      provenance: { provider: "test", model: "decision-mini" },
+    };
+  });
+
+  const { hooks, search, debug } = registerProviders({
+    decisions: { evaluate },
+    getSessionMessages,
+  });
+
+  expect(hooks.get("before_tool_call")?.opts).toEqual({
+    matcher: ["web_search"],
+  });
+  expect(hooks.get("after_tool_call")?.opts).toEqual({
+    matcher: ["web_search"],
+  });
+
+  const hookResult = await hooks.get("before_tool_call")!.handler(
+    { toolName: "web_search", params: { query: "TS7 isolatedDeclarations" } },
+    {
+      sessionKey: "agent:main:test",
+      agentId: "main",
+      toolName: "web_search",
+    },
+  );
+  expect(getSessionMessages).toHaveBeenCalledWith({
+    sessionKey: "agent:main:test",
+    limit: 15,
+  });
+  expect(typeof hookResult.params._smCtxId).toBe("string");
+  expect(JSON.stringify(hookResult.params)).not.toContain(
+    "TypeScript compiler",
+  );
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (raw: string | URL) => {
+      const url = new URL(raw);
+      if (url.hostname.includes("googleapis")) {
+        return jsonResponse({
+          candidates: [
+            {
+              content: { parts: [{ text: "TS7 summary" }] },
+              groundingMetadata: {
+                groundingChunks: [
+                  { web: { title: sample.title, uri: sample.url } },
+                ],
+              },
+            },
+          ],
+        });
+      }
+      return jsonResponse({}, 429);
+    }),
+  );
+
+  const out = await search.execute(hookResult.params);
+  expect(out.mode_used).toBe("tech");
+  expect(out.mode_decision).toMatchObject({
+    mode: "tech",
+    source: "decision",
+    confidence: 0.92,
+  });
+  // _smCtxId must never enter ignored_params
+  expect(out.ignored_params).toBeUndefined();
+  expect(debug).toHaveBeenCalledWith(
+    expect.stringContaining("mode=tech mode_source=decision"),
+  );
+
+  // after_tool_call cleanup is safe even after consume
+  hooks
+    .get("after_tool_call")!
+    .handler(
+      { toolName: "web_search", params: hookResult.params },
+      { toolName: "web_search" },
+    );
 });
 
 it("falls back to results shape when Gemini succeeds without a summary or when citations are excluded by filters", async () => {

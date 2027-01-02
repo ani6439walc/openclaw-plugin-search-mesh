@@ -4,7 +4,7 @@
   "description": "Fallback routing for web search and page extraction.",
   "categories": ["web"],
   "activation": {
-    "onStartup": false
+    "onStartup": true
   },
   "contracts": {
     "webSearchProviders": ["search-mesh"],
@@ -12,6 +12,9 @@
   },
   "uiHints": {
     "geminiApiKey": {
+      "sensitive": true
+    },
+    "braveApiKey": {
       "sensitive": true
     },
     "anySearchApiKey": {
@@ -26,6 +29,31 @@
     "additionalProperties": false,
     "properties": {
       "geminiApiKey": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source", "provider", "id"],
+            "properties": {
+              "source": {
+                "enum": ["env", "file", "exec", "store"]
+              },
+              "provider": {
+                "type": "string",
+                "minLength": 1
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        ]
+      },
+      "braveApiKey": {
         "anyOf": [
           {
             "type": "string"
@@ -107,6 +135,60 @@
       "searxngUrl": {
         "type": "string",
         "format": "uri"
+      },
+      "chains": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "general": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "enum": ["gemini", "brave", "anysearch", "firecrawl", "searxng"]
+            }
+          },
+          "news": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "enum": ["gemini", "brave", "anysearch", "firecrawl", "searxng"]
+            }
+          },
+          "tech": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "enum": ["gemini", "brave", "anysearch", "firecrawl", "searxng"]
+            }
+          },
+          "academic": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "enum": ["gemini", "brave", "anysearch", "firecrawl", "searxng"]
+            }
+          },
+          "social": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "enum": ["gemini", "brave", "anysearch", "firecrawl", "searxng"]
+            }
+          },
+          "images": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "enum": ["gemini", "brave", "anysearch", "firecrawl", "searxng"]
+            }
+          }
+        }
       }
     }
   }

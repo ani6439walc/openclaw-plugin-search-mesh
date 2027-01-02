@@ -9,11 +9,33 @@ import {
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 
 type Config = OpenClawPluginApi["config"];
+
+export const searchModes = [
+  "general",
+  "news",
+  "tech",
+  "academic",
+  "social",
+  "images",
+] as const;
+export type SearchMode = (typeof searchModes)[number];
+
+export const searchEngines = [
+  "gemini",
+  "brave",
+  "anysearch",
+  "firecrawl",
+  "searxng",
+] as const;
+export type SearchEngine = (typeof searchEngines)[number];
+
 const envKeys = {
   geminiApiKey: "GEMINI_API_KEY",
+  braveApiKey: "BRAVE_API_KEY",
   anySearchApiKey: "ANYSEARCH_API_KEY",
   firecrawlApiKey: "FIRECRAWL_API_KEY",
 } as const;
+export type CredentialKeyName = keyof typeof envKeys;
 
 export class Failure extends Error {}
 
@@ -61,36 +83,94 @@ export async function abortable<T>(
   });
 }
 
+function parseChains(
+  raw: unknown,
+): Partial<Record<SearchMode, readonly SearchEngine[]>> | undefined {
+  const obj = record(raw);
+  const out: Partial<Record<SearchMode, readonly SearchEngine[]>> = {};
+  let hasAny = false;
+  for (const mode of searchModes) {
+    const list = obj[mode];
+    if (!Array.isArray(list)) continue;
+    const valid = Array.from(
+      new Set(
+        list.filter(
+          (item): item is SearchEngine =>
+            typeof item === "string" &&
+            (searchEngines as readonly string[]).includes(item),
+        ),
+      ),
+    );
+    if (valid.length > 0) {
+      out[mode] = valid;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
 export function settings(config: Config) {
   const values = config.plugins?.entries?.["search-mesh"]?.config ?? {};
+  const chains = parseChains(values.chains);
+
+  async function optionalKey(
+    name: CredentialKeyName,
+  ): Promise<string | undefined> {
+    const input = values[name];
+    const ref = coerceSecretRef(input, config.secrets?.defaults);
+    if (ref) {
+      try {
+        const resolved = await resolveSecretRefValues([ref], { config });
+        const value = text(resolved.values().next().value);
+        if (value) return value;
+      } catch {
+        // Continue to the environment fallback without exposing resolver errors.
+      }
+    } else if (text(input)) {
+      return text(input);
+    }
+    const value = text(process.env[envKeys[name]]);
+    return value || undefined;
+  }
+
   return {
     geminiModel: text(values.geminiModel) || "gemini-2.5-flash",
     searxngUrl:
       text(values.searxngUrl) ||
       "https://searxng.ai-planet.knative.weii.cloud/search?format=json",
-    async key(name: keyof typeof envKeys) {
-      const input = values[name];
-      const ref = coerceSecretRef(input, config.secrets?.defaults);
-      if (ref) {
-        try {
-          const resolved = await resolveSecretRefValues([ref], { config });
-          const value = text(resolved.values().next().value);
-          if (value) return value;
-        } catch {
-          // Continue to the environment fallback without exposing resolver errors.
-        }
-      } else if (text(input)) {
-        return text(input);
-      }
-      const value = text(process.env[envKeys[name]]);
+    ...(chains ? { chains } : {}),
+    optionalKey,
+    async key(name: CredentialKeyName) {
+      const value = await optionalKey(name);
       if (!value) throw new Failure("missing_credential");
       return value;
     },
   };
 }
 
-export type Settings = ReturnType<typeof settings>;
+export type Settings = {
+  geminiModel: string;
+  searxngUrl: string;
+  chains?: Partial<Record<SearchMode, readonly SearchEngine[]>>;
+  key(name: CredentialKeyName): Promise<string>;
+  optionalKey?(name: CredentialKeyName): Promise<string | undefined>;
+};
 export type Trace = { engine: string; status: string }[];
+
+export async function resolveOptionalKey(
+  cfg: Settings,
+  name: CredentialKeyName,
+): Promise<string | undefined> {
+  if (cfg.optionalKey) return cfg.optionalKey(name);
+  try {
+    return await cfg.key(name);
+  } catch (error) {
+    if (error instanceof Failure && error.message === "missing_credential") {
+      return undefined;
+    }
+    throw error;
+  }
+}
 
 export function text(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
